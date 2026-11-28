@@ -55,7 +55,15 @@ export class DocumentsService {
             AND t.organization_id = :organizationId
             AND (
               (
-                  t.status = 'PENDING_REVIEW'
+                  (t.status = 'PENDING_REVIEW' OR (
+                    t.is_multi_department AND EXISTS (
+                      SELECT 1 FROM public.task_workflow_routes pending_route
+                      WHERE pending_route.task_id = t.id
+                        AND pending_route.is_multi_department = TRUE
+                        AND pending_route.work_status = 'PENDING_REVIEW'
+                        AND pending_route.route_status = 'ACCEPTED'
+                    )
+                  ))
                   AND (t.created_by = :actorId OR t.assigned_by = :actorId)
               )
               OR (

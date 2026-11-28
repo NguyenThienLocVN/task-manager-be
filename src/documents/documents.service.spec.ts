@@ -45,6 +45,7 @@ describe('DocumentsService mailbox filtering', () => {
     expect(clauses[0].sql).toContain('public.task_department_managers');
     expect(clauses[0].sql).toContain("role.code = 'LANH_DAO_PHONG'");
     expect(clauses[0].sql).toContain("t.status = 'PENDING_REVIEW'");
+    expect(clauses[0].sql).toContain("pending_route.work_status = 'PENDING_REVIEW'");
     expect(clauses[0].sql).toContain('t.created_by = :actorId OR t.assigned_by = :actorId');
     expect(clauses[0].parameters).toEqual({
       actorId: actor.id,

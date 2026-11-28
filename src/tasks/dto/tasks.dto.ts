@@ -1,5 +1,5 @@
 import { OmitType, PartialType } from '@nestjs/mapped-types';
-import { IsBoolean, IsDateString, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
+import { ArrayNotEmpty, ArrayUnique, IsArray, IsBoolean, IsDateString, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, IsUUID, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export const TASK_STATUSES = ['NEW','ASSIGNED','IN_PROGRESS','PENDING_REVIEW','COMPLETED','CANCELLED'] as const;
@@ -18,8 +18,9 @@ export class CreateTaskDto {
   @IsOptional() @IsInt() @Min(1) @Max(5) priority?: number;
   @IsOptional() @IsBoolean() isImportant?: boolean;
   @IsOptional() @IsBoolean() isConfidential?: boolean;
+  @ValidateIf((_object, value) => value !== undefined) @IsArray() @ArrayNotEmpty() @ArrayUnique() @IsUUID(undefined, { each: true }) departmentIds?: string[];
 }
-export class UpdateTaskDto extends PartialType(CreateTaskDto) {
+export class UpdateTaskDto extends PartialType(OmitType(CreateTaskDto, ['departmentIds'] as const)) {
   @IsOptional() @IsString() result?: string;
 }
 export class QueryTasksDto {
@@ -51,6 +52,7 @@ export class AssignTaskDto {
   @IsOptional() @IsString() note?: string;
 }
 export class ProgressDto {
+  @IsOptional() @IsUUID() routeId?: string;
   @Type(() => Number) @IsInt() @Min(0) @Max(100) progressPercent!: number;
   @IsOptional() @IsString() content?: string;
   @IsOptional() @IsString() difficulties?: string;

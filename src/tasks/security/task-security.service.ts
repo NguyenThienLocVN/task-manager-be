@@ -78,6 +78,14 @@ export class TaskSecurityService {
     return roles.length > 0;
   }
 
+  async isDepartmentManager(actor: TaskActor): Promise<boolean> {
+    const rows = await this.db.query(`SELECT 1 FROM public.task_department_managers dm
+      JOIN public.departments d ON d.id=dm.department_id
+      WHERE dm.user_id=$1 AND dm.is_active=true AND d.organization_id=$2 AND d.is_active=true LIMIT 1`,
+    [actor.id, actor.organizationId]);
+    return rows.length > 0;
+  }
+
   async requireAnyPermission(
     actor: TaskActor,
     codes: string[],

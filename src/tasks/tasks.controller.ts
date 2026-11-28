@@ -47,7 +47,8 @@ export class TasksController {
     }
     if (
       allowDepartmentViewer &&
-      await this.security.canViewDepartment(actor, actor.departmentId)
+      (await this.security.canViewDepartment(actor, actor.departmentId) ||
+        await this.security.isDepartmentManager(actor))
     ) return actor;
     throw new ForbiddenException(
       `Thiếu một trong các quyền: ${permissions.join(', ')}`,
@@ -56,7 +57,9 @@ export class TasksController {
 
   @Post()
   async create(@CurrentUser() user: AuthUser, @Body() dto: CreateTaskDto) {
-    return this.service.create(await this.authorize(user, 'TASK_CREATE'), dto);
+    const actor = await this.authorize(user, 'TASK_CREATE');
+    if (dto.departmentIds !== undefined) await this.security.requirePermission(actor, 'TASK_ASSIGN');
+    return this.service.create(actor, dto);
   }
 
   @Get()
@@ -96,6 +99,11 @@ export class TasksController {
   @Delete(':id')
   async delete(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.service.delete(await this.authorize(user, 'TASK_DELETE'), id);
+  }
+
+  @Post(':id/complete')
+  async complete(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.service.complete(await this.authorize(user, 'TASK_UPDATE'), id);
   }
 
   @Get(':id/subtasks')
@@ -144,8 +152,8 @@ export class TasksController {
   }
 
   @Post(':id/remind')
-  async remind(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+  async remind(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Query('routeId', new ParseUUIDPipe({ optional: true })) routeId?: string) {
     const actor = await this.authorizeAny(user, TASK_VIEW_PERMISSIONS);
-    return this.service.sendReminder(actor, id);
+    return this.service.sendReminder(actor, id, routeId);
   }
 }

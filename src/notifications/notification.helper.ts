@@ -17,11 +17,12 @@ export type NotifyInput = {
   title: string;
   content?: string | null;
   type: NotificationType | string;
+  includeActor?: boolean;
 };
 
-// Tạo thông báo trong cùng transaction/manager; loại trùng và không báo cho chính người thực hiện.
+// Tạo thông báo trong cùng transaction/manager; loại trùng và mặc định không báo cho người thực hiện.
 export async function notifyUsers(m: EntityManager, input: NotifyInput): Promise<void> {
-  const ids = [...new Set(input.recipientIds.filter((id): id is string => !!id && id !== input.actorId))];
+  const ids = [...new Set(input.recipientIds.filter((id): id is string => !!id && (input.includeActor || id !== input.actorId)))];
   if (!ids.length) return;
   await m.query(
     `INSERT INTO public.notifications(user_id,task_id,title,content,notification_type,is_read,created_at)

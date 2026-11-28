@@ -6,6 +6,7 @@ import { notifyUsers, NotificationType } from '../notifications/notification.hel
 import { TaskSecurityService } from './security/task-security.service';
 import { MailService } from '../mail/mail.service';
 import { deleteStoredFile } from '../documents/file-storage';
+import { departmentRecipients, routeNotificationContent } from './workflow/department-recipients';
 
 
 const editable = new Set(['title','description','task_code','document_id','plan_id','start_date','due_date','priority','is_important','is_confidential']);
@@ -36,7 +37,18 @@ export class TasksService {
     const assigned=await m.query('SELECT 1 FROM public.task_assignments WHERE task_id=$1 AND user_id=$2 AND is_active=true LIMIT 1',[task.id,actor.id]);
     const manager=task.department_id ? await m.query('SELECT 1 FROM public.task_department_managers WHERE department_id=$1 AND user_id=$2 AND is_active=true LIMIT 1',[task.department_id,actor.id]) : [];
     const departmentViewer = await this.security.canViewDepartment(actor, task.department_id);
-    if (![task.created_by,task.assigned_by,task.responsible_user_id].includes(actor.id) && !assigned.length && !manager.length && !departmentViewer)
+    let sharedAccess = false;
+    if (task.is_multi_department) {
+      const canViewOwnDepartment = await this.security.canViewDepartment(actor, actor.departmentId);
+      const routes = await m.query(`SELECT 1 FROM public.task_workflow_routes r
+        WHERE r.task_id=$1 AND r.is_multi_department AND r.route_status IN ('PENDING','ACCEPTED')
+        AND (EXISTS (SELECT 1 FROM public.task_department_managers dm
+          WHERE dm.department_id=r.department_id AND dm.user_id=$2 AND dm.is_active=true)
+          OR ($3::boolean AND r.department_id=$4)) LIMIT 1`,
+      [task.id, actor.id, canViewOwnDepartment, actor.departmentId]);
+      sharedAccess = routes.length > 0;
+    }
+    if (![task.created_by,task.assigned_by,task.responsible_user_id].includes(actor.id) && !assigned.length && !manager.length && !departmentViewer && !sharedAccess)
       throw new ForbiddenException('Bạn không tham gia công việc này');
   }
   private assertManager(actor: Actor, task: any) {
@@ -47,10 +59,45 @@ export class TasksService {
     if (dto.startDate && dto.dueDate && dto.startDate > dto.dueDate) throw new BadRequestException('dueDate before startDate');
     return this.db.transaction(async m => {
       if (dto.parentTaskId) {const parent=await this.task(m, actor, dto.parentTaskId);await this.canRead(m,actor,parent);}
+      const departments = dto.departmentIds;
+      if (departments !== undefined) {
+        if (!departments.length || new Set(departments).size !== departments.length) throw new BadRequestException('Invalid departments');
+        const valid = await m.query(
+          'SELECT id FROM public.departments WHERE id=ANY($1::uuid[]) AND organization_id=$2 AND is_active=true',
+          [departments, this.org(actor)],
+        );
+        if (valid.length !== departments.length) throw new BadRequestException('Invalid department');
+      }
       const rows = await m.query(`INSERT INTO public.tasks
-      (task_code,title,description,document_id,plan_id,parent_task_id,organization_id,department_id,assigned_by,responsible_user_id,start_date,due_date,priority,status,progress_percent,is_important,is_confidential,created_by,created_at,updated_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'NEW',0,$14,$15,$9,NOW(),NOW()) RETURNING *`,
-      [dto.taskCode ?? null,dto.title,dto.description ?? null,dto.documentId ?? null,dto.planId ?? null,dto.parentTaskId ?? null,dto.organizationId,null,actor.id,null,dto.startDate ?? null,dto.dueDate ?? null,dto.priority ?? 3,dto.isImportant ?? false,dto.isConfidential ?? false]);
+      (task_code,title,description,document_id,plan_id,parent_task_id,organization_id,department_id,assigned_by,responsible_user_id,start_date,due_date,priority,status,progress_percent,is_important,is_confidential,created_by,created_at,updated_at,is_multi_department)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$16,0,$14,$15,$9,NOW(),NOW(),$17) RETURNING *`,
+      [dto.taskCode ?? null,dto.title,dto.description ?? null,dto.documentId ?? null,dto.planId ?? null,dto.parentTaskId ?? null,dto.organizationId,null,actor.id,null,dto.startDate ?? null,dto.dueDate ?? null,dto.priority ?? 3,dto.isImportant ?? false,dto.isConfidential ?? false,departments ? 'ASSIGNED' : 'NEW',!!departments]);
+      if (departments) {
+        const issuers = await m.query('SELECT full_name FROM public.users WHERE id=$1 AND organization_id=$2', [actor.id, this.org(actor)]);
+        if (!issuers.length) throw new NotFoundException('Issuer not found');
+        const routes = [];
+        const departmentsWithoutLeaders: string[] = [];
+        const recipients: string[] = [];
+        for (const departmentId of departments) {
+          const route = await m.query(`INSERT INTO public.task_workflow_routes
+            (task_id,route_type,department_id,issued_by,is_multi_department,work_status)
+            VALUES($1,'DEPARTMENT',$2,$3,true,'ASSIGNED') RETURNING *`,
+          [rows[0].id, departmentId, actor.id]);
+          routes.push(route[0]);
+          const leaders = await departmentRecipients(m, departmentId, this.org(actor));
+          if (!leaders.length) departmentsWithoutLeaders.push(departmentId);
+          recipients.push(...leaders);
+        }
+        await notifyUsers(m, {
+          actorId: actor.id, taskId: rows[0].id, recipientIds: recipients,
+          includeActor: true,
+          type: NotificationType.TASK_ROUTED, title: 'Bạn được giao công việc mới',
+          content: routeNotificationContent(dto.title, rows[0].due_date, issuers[0].full_name),
+        });
+        await m.query(`INSERT INTO public.task_history(task_id,action,performed_by,old_value,new_value,created_at)
+          VALUES($1,'ROUTE',$2,NULL,$3,NOW())`, [rows[0].id, actor.id, JSON.stringify(departments)]);
+        return { ...rows[0], routes, departmentsWithoutLeaders };
+      }
       return rows[0];
     });
   }
@@ -69,7 +116,7 @@ export class TasksService {
       await this.canRead(this.db.manager, actor, t);
     }
     const files=await this.db.manager.query(
-      `SELECT id,file_name,mime_type,file_size,created_at
+      `SELECT id,file_name,mime_type,file_size,created_at,route_id
        FROM public.task_result_files WHERE task_id=$1 ORDER BY created_at DESC`,
       [id],
     );
@@ -81,6 +128,7 @@ export class TasksService {
         mime_type: string;
         file_size: string;
         created_at: Date;
+        route_id: string | null;
       }) => ({
         id: file.id,
         fileName: file.file_name,
@@ -88,23 +136,34 @@ export class TasksService {
         fileSize: file.file_size,
         createdAt: file.created_at,
         downloadUrl: `/api/tasks/${id}/result-files/${file.id}/download`,
+        ...(file.route_id ? { routeId: file.route_id } : {}),
       })),
     };
   }
-  async sendReminder(actor: Actor, id: string) {
+  async sendReminder(actor: Actor, id: string, routeId?: string) {
     const task = await this.task(this.db.manager, actor, id);
     await this.canRead(this.db.manager, actor, task);
 
     let email: string | undefined;
     try {
-      if (!task.responsible_user_id) {
+      let responsibleUserId = task.responsible_user_id;
+      if (task.is_multi_department) {
+        if (!routeId) throw new BadRequestException('routeId required for a multi-department task');
+        const routes = await this.db.query(`SELECT responsible_user_id FROM public.task_workflow_routes
+          WHERE task_id=$1 AND id=$2 AND is_multi_department=true AND route_status='ACCEPTED'`, [id, routeId]);
+        if (!routes.length) throw new BadRequestException('Accepted department route not found');
+        responsibleUserId = routes[0].responsible_user_id;
+      } else if (routeId) {
+        throw new BadRequestException('routeId is only supported for multi-department tasks');
+      }
+      if (!responsibleUserId) {
         throw new BadRequestException('Task has no responsible user');
       }
 
       const recipients = await this.db.query(
         `SELECT email FROM public.users
          WHERE id=$1 AND organization_id=$2 AND is_active=true`,
-        [task.responsible_user_id, this.org(actor)],
+        [responsibleUserId, this.org(actor)],
       );
       email = recipients[0]?.email;
       if (!email) {
@@ -167,10 +226,13 @@ export class TasksService {
       't.responsible_user_id=$2',
       'EXISTS(SELECT 1 FROM public.task_assignments a WHERE a.task_id=t.id AND a.user_id=$2 AND a.is_active=true)',
       'EXISTS(SELECT 1 FROM public.task_department_managers dm WHERE dm.department_id=t.department_id AND dm.user_id=$2 AND dm.is_active=true)',
+      `EXISTS(SELECT 1 FROM public.task_workflow_routes r JOIN public.task_department_managers dm ON dm.department_id=r.department_id
+        WHERE r.task_id=t.id AND r.is_multi_department AND r.route_status IN ('PENDING','ACCEPTED') AND dm.user_id=$2 AND dm.is_active=true)`,
     ];
     if (!canViewAll && await this.security.canViewDepartment(actor, actor.departmentId)) {
       params.push(actor.departmentId);
       visibility.push(`t.department_id=$${params.length}`);
+      visibility.push(`EXISTS(SELECT 1 FROM public.task_workflow_routes r WHERE r.task_id=t.id AND r.is_multi_department AND r.route_status IN ('PENDING','ACCEPTED') AND r.department_id=$${params.length})`);
     }
     const filters = canViewAll
       ? []
@@ -184,9 +246,15 @@ export class TasksService {
       if (canViewAll) add('t.organization_id', q.organizationId);
     }
     if(q.documentId) add('t.document_id',q.documentId);
-    if(q.responsibleUserId) add('t.responsible_user_id',q.responsibleUserId);
+    if(q.responsibleUserId) {
+      params.push(q.responsibleUserId);
+      filters.push(`(t.responsible_user_id=$${params.length} OR EXISTS(SELECT 1 FROM public.task_workflow_routes r WHERE r.task_id=t.id AND r.is_multi_department AND r.responsible_user_id=$${params.length}))`);
+    }
     if(q.status) add('t.status',q.status);
-    if(q.departmentId) add('t.department_id',q.departmentId);
+    if(q.departmentId) {
+      params.push(q.departmentId);
+      filters.push(`(t.department_id=$${params.length} OR EXISTS(SELECT 1 FROM public.task_workflow_routes r WHERE r.task_id=t.id AND r.is_multi_department AND r.department_id=$${params.length}))`);
+    }
     const range=(from?:string,to?:string,label='')=>{if(from&&to&&from>to) throw new BadRequestException(`${label}From must not be after ${label}To`);};
     range(q.startDateFrom,q.startDateTo,'startDate');
     range(q.dueDateFrom,q.dueDateTo,'dueDate');
@@ -247,7 +315,6 @@ export class TasksService {
         'SELECT id FROM public.tasks WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE',
         [taskIds],
       );
-      await m.query('DELETE FROM public.task_workflow_routes WHERE task_id=ANY($1::uuid[])', [taskIds]);
       await m.query('DELETE FROM public.task_assignments WHERE task_id=ANY($1::uuid[])', [taskIds]);
       await m.query('DELETE FROM public.task_progress WHERE task_id=ANY($1::uuid[])', [taskIds]);
       await m.query('DELETE FROM public.task_comments WHERE task_id=ANY($1::uuid[])', [taskIds]);
@@ -257,6 +324,7 @@ export class TasksService {
         'DELETE FROM public.task_result_files WHERE task_id=ANY($1::uuid[]) RETURNING storage_key',
         [taskIds],
       );
+      await m.query('DELETE FROM public.task_workflow_routes WHERE task_id=ANY($1::uuid[])', [taskIds]);
       await m.query('DELETE FROM public.tasks WHERE id=ANY($1::uuid[])', [taskIds]);
 
       return { files, result: { deleted: true, id, deletedCount: taskIds.length } };
@@ -280,19 +348,45 @@ export class TasksService {
     let departmentScope = '';
     if (await this.security.canViewDepartment(actor, actor.departmentId)) {
       params.push(actor.departmentId);
-      departmentScope = ` OR t.department_id=$${params.length}`;
+      departmentScope = ` OR t.department_id=$${params.length} OR EXISTS(SELECT 1 FROM public.task_workflow_routes r WHERE r.task_id=t.id AND r.is_multi_department AND r.route_status IN ('PENDING','ACCEPTED') AND r.department_id=$${params.length})`;
     }
-    return this.db.query(`SELECT t.* FROM public.tasks t WHERE t.parent_task_id=$1 AND t.organization_id=$2 AND (t.created_by=$3 OR t.assigned_by=$3 OR t.responsible_user_id=$3 OR EXISTS(SELECT 1 FROM public.task_assignments a WHERE a.task_id=t.id AND a.user_id=$3 AND a.is_active=true)${departmentScope}) ORDER BY t.created_at DESC LIMIT 100`,params);
+    return this.db.query(`SELECT t.* FROM public.tasks t WHERE t.parent_task_id=$1 AND t.organization_id=$2 AND (t.created_by=$3 OR t.assigned_by=$3 OR t.responsible_user_id=$3 OR EXISTS(SELECT 1 FROM public.task_assignments a WHERE a.task_id=t.id AND a.user_id=$3 AND a.is_active=true) OR EXISTS(SELECT 1 FROM public.task_workflow_routes r JOIN public.task_department_managers dm ON dm.department_id=r.department_id WHERE r.task_id=t.id AND r.is_multi_department AND r.route_status IN ('PENDING','ACCEPTED') AND dm.user_id=$3 AND dm.is_active=true)${departmentScope}) ORDER BY t.created_at DESC LIMIT 100`,params);
   }
   async addProgress(actor:Actor,id:string,dto:ProgressDto) {
     return this.db.transaction(async m=>{
       const t=await this.task(m,actor,id,true); await this.canRead(m,actor,t);
+      if(t.is_multi_department) {
+        if(!dto.routeId) throw new BadRequestException('routeId required for a multi-department task');
+        const routes=await m.query(`SELECT * FROM public.task_workflow_routes WHERE id=$1 AND task_id=$2 AND is_multi_department=true AND route_status='ACCEPTED' FOR UPDATE`,[dto.routeId,id]);
+        const route=routes[0];
+        if(!route) throw new BadRequestException('Accepted department route not found');
+        if(route.responsible_user_id!==actor.id && actor.id!==t.created_by && actor.id!==t.assigned_by) throw new ForbiddenException('Not assigned to this department');
+        if(!['ASSIGNED','IN_PROGRESS'].includes(route.work_status)) throw new BadRequestException('Department route is not in progress');
+        const rows=await m.query(`INSERT INTO public.task_progress(task_id,user_id,progress_percent,content,difficulties,proposed_solution,created_at,route_id) VALUES ($1,$2,$3,$4,$5,$6,NOW(),$7) RETURNING *`,[id,actor.id,dto.progressPercent,dto.content??null,dto.difficulties??null,dto.proposedSolution??null,route.id]);
+        await m.query(`UPDATE public.task_workflow_routes SET progress_percent=$2,work_status='IN_PROGRESS' WHERE id=$1`,[route.id,dto.progressPercent]);
+        await m.query(`UPDATE public.tasks SET progress_percent=(SELECT COALESCE(AVG(progress_percent),0) FROM public.task_workflow_routes WHERE task_id=$1 AND is_multi_department AND route_status IN ('PENDING','ACCEPTED')),updated_at=NOW() WHERE id=$1`,[id]);
+        await m.query('INSERT INTO public.task_history(task_id,action,performed_by,old_value,new_value,created_at) VALUES ($1,$2,$3,$4,$5,NOW())',[id,'PROGRESS',actor.id,JSON.stringify({routeId:route.id,progressPercent:route.progress_percent}),JSON.stringify({routeId:route.id,progressPercent:dto.progressPercent})]);
+        return rows[0];
+      }
+      if(dto.routeId) throw new BadRequestException('routeId is only supported for multi-department tasks');
       const a=await m.query('SELECT 1 FROM public.task_assignments WHERE task_id=$1 AND user_id=$2 AND is_active=true',[id,actor.id]);
       if(t.responsible_user_id!==actor.id && !a.length && actor.id!==t.created_by && actor.id!==t.assigned_by) throw new ForbiddenException('Not assigned');
       if(['COMPLETED','CANCELLED'].includes(t.status)) throw new BadRequestException('Closed task');
       const rows=await m.query(`INSERT INTO public.task_progress(task_id,user_id,progress_percent,content,difficulties,proposed_solution,created_at) VALUES ($1,$2,$3,$4,$5,$6,NOW()) RETURNING *`,[id,actor.id,dto.progressPercent,dto.content??null,dto.difficulties??null,dto.proposedSolution??null]);
       await m.query('UPDATE public.tasks SET progress_percent=$2, updated_at=NOW() WHERE id=$1',[id,dto.progressPercent]);
       await m.query('INSERT INTO public.task_history(task_id,action,performed_by,old_value,new_value,created_at) VALUES ($1,$2,$3,$4,$5,NOW())',[id,'PROGRESS',actor.id,JSON.stringify(t.progress_percent),JSON.stringify(dto.progressPercent)]);
+      return rows[0];
+    });
+  }
+  async complete(actor: Actor, id: string) {
+    return this.db.transaction(async m => {
+      const task = await this.task(m, actor, id, true);
+      this.assertManager(actor, task);
+      if (!task.is_multi_department) throw new BadRequestException('Manual completion is only supported for multi-department tasks');
+      if (['COMPLETED', 'CANCELLED'].includes(task.status)) throw new BadRequestException('Closed task');
+      const rows = await m.query(`UPDATE public.tasks SET status='COMPLETED',completed_at=NOW(),updated_at=NOW() WHERE id=$1 RETURNING *`, [id]);
+      await m.query(`INSERT INTO public.task_history(task_id,action,performed_by,old_value,new_value,created_at) VALUES($1,'COMPLETE',$2,$3,$4,NOW())`,
+        [id, actor.id, JSON.stringify(task.status), JSON.stringify('COMPLETED')]);
       return rows[0];
     });
   }
@@ -329,11 +423,23 @@ export class TasksService {
     const {groupBy='department',...filters}=q;
     const {where,params}=await this.buildFilters(actor,filters);
     const byDept=groupBy==='department';
-    const key=byDept?'t.department_id':'t.responsible_user_id';
+    const key='task_group.id';
     const join=byDept
-      ?'LEFT JOIN public.departments g ON g.id=t.department_id'
-      :'LEFT JOIN public.users g ON g.id=t.responsible_user_id';
+      ?'LEFT JOIN public.departments g ON g.id=task_group.id'
+      :'LEFT JOIN public.users g ON g.id=task_group.id';
     const name=byDept?'g.name':'g.full_name';
+    const routeFilters: string[] = [];
+    if (q.departmentId) {
+      params.push(q.departmentId);
+      routeFilters.push(`r.department_id=$${params.length}`);
+    }
+    if (q.responsibleUserId) {
+      params.push(q.responsibleUserId);
+      routeFilters.push(`r.responsible_user_id=$${params.length}`);
+    }
+    const routeWhere=routeFilters.length ? ` AND ${routeFilters.join(' AND ')}` : '';
+    const routeKey=byDept?'r.department_id':'r.responsible_user_id';
+    const legacyKey=byDept?'t.department_id':'t.responsible_user_id';
     const data=await this.db.query(`SELECT ${key} AS "groupId", ${name} AS "groupName",
       count(*)::int AS total,
       count(*) FILTER (WHERE t.status='NEW')::int AS "new",
@@ -344,7 +450,14 @@ export class TasksService {
       count(*) FILTER (WHERE t.status='CANCELLED')::int AS cancelled,
       count(*) FILTER (WHERE t.due_date<CURRENT_DATE AND t.status NOT IN ('COMPLETED','CANCELLED'))::int AS overdue,
       COALESCE(round(avg(t.progress_percent),1),0)::float AS "avgProgress"
-      FROM public.tasks t ${join} WHERE ${where}
+      FROM public.tasks t
+      JOIN LATERAL (
+        SELECT DISTINCT ${routeKey} AS id FROM public.task_workflow_routes r
+        WHERE t.is_multi_department AND r.task_id=t.id AND r.is_multi_department
+          AND r.route_status IN ('PENDING','ACCEPTED')${routeWhere}
+        UNION ALL SELECT ${legacyKey} AS id WHERE NOT t.is_multi_department
+      ) task_group ON TRUE
+      ${join} WHERE ${where}
       GROUP BY ${key}, ${name} ORDER BY total DESC, ${name} NULLS LAST`,params);
     return {groupBy,data};
   }

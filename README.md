@@ -41,6 +41,34 @@ Multipart uploads decode filenames as UTF-8 for both task result files and docum
 
 Apply `database/migrations/20261103_create_task_result_files.sql` before deploying this change. Uploaded files are stored using the existing local upload storage.
 
+## Assigning one task to multiple departments
+
+Apply `database/migrations/20261128_multi_department_tasks.sql` before deploying the backend. The migration requires the existing task workflow and result-file tables and must be applied once, with a backup and the usual deployment precautions. It does not convert existing tasks. Deploy compatible backend instances together.
+
+`POST /api/tasks` still creates an unassigned task when `departmentIds` is omitted. To create and assign one shared task, supply a nonempty array of unique department UUIDs from the same organization:
+
+```json
+{
+  "title": "Công việc chung",
+  "organizationId": "00000000-0000-4000-8000-000000000001",
+  "dueDate": "2027-01-01",
+  "departmentIds": [
+    "00000000-0000-4000-8000-000000000002",
+    "00000000-0000-4000-8000-000000000003"
+  ]
+}
+```
+
+Creating with `departmentIds` requires both `TASK_CREATE` and `TASK_ASSIGN`. All departments must be active and belong to the organization; validation, task/route creation, history and notifications are transactional. The response includes `routes` (one per department, with its `id`), and `departmentsWithoutLeaders` for departments without an eligible recipient. Assignment still succeeds for these departments. Active, unlocked users mapped in `task_department_managers` or holding the active `LANH_DAO_PHONG` role in the department receive an internal `TASK_ROUTED` notification. Recipients are deduplicated, including when the issuer is a leader; no email is sent.
+
+Use the route `id` as `routeId` in the JSON body of `POST /api/tasks/{id}/accept`, `/delegate`, `/progress`, `/submit-review` and `/review`. For multipart submission, send `routeId` as a text field. Each route has its own `work_status`, responsible user, progress, result and result file. The existing `GET /api/tasks/{id}/routes` returns these fields; task details list files with their `routeId` and existing download URLs. `POST /api/tasks/{id}/remind?routeId=...` targets that route's responsible user. Existing single-department tasks continue to use their existing requests without `routeId`; `/route` cannot replace the routes of a shared task.
+
+`POST /api/tasks/{id}/accept` also accepts an optional `note` string of up to 2,000 characters, for example `{"routeId":"<route UUID>","note":"Đã tiếp nhận"}`. The note is recorded in the `ACCEPT` history entry's `new_value`, not in the original route note. It is also supported for single-department tasks without `routeId`.
+
+The issuer can manually complete the shared task at any time using `POST /api/tasks/{id}/complete` with `TASK_UPDATE`. This changes the shared task status, but does not stop any department route: pending or unfinished departments can still accept, delegate, update progress, submit and be reviewed. Shared task progress is the average of department progress, so a manually completed task may show less than 100%. Department review does not itself complete the shared task.
+
+The PostgreSQL integration test is opt-in: point `TASK_TEST_DB_SOCKET`, `TASK_TEST_DB_PORT`, `TASK_TEST_DB_USER`, and optionally `TASK_TEST_DB_NAME` at a **disposable** database with the application schema and migration already applied, then run `npx vitest run src/tasks/multi-department.integration.spec.ts`. The test writes fixtures and must not run against production.
+
 ## Task reminder email
 
 Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, and `MAIL_FROM` in the backend environment. Configure `FRONTEND_URL` to the frontend origin; reminder links default to `https://qlcv.aiphuongtankhai.vn` when it is unset. The existing transport uses STARTTLS on port 587 (`secure: false`); implicit TLS on port 465 requires changing the transport configuration. Keep credentials out of version control.

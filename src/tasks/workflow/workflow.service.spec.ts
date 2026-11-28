@@ -1,10 +1,15 @@
-import { ForbiddenException } from '@nestjs/common';
+import { ForbiddenException, type INestApplication, ValidationPipe } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
 import { randomUUID } from 'node:crypto';
 import { unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { DataSource, EntityManager } from 'typeorm';
+import request from 'supertest';
+import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
 import { deleteStoredFile, TEMP_DIR } from '../../documents/file-storage';
+import { TasksService } from '../tasks.service';
+import { WorkflowController } from './workflow.controller';
 import { WorkflowService } from './workflow.service';
 import { TaskSecurityService, type TaskActor } from '../security/task-security.service';
 
@@ -108,6 +113,76 @@ describe('WorkflowService department acceptance', () => {
       expect.anything(),
     );
   });
+
+  it('records an optional acceptance note for a legacy single-department task', async () => {
+    const { service, manager } = createService([{ id: 1 }]);
+
+    await service.accept(actor, taskId, undefined, 'Đã tiếp nhận');
+    const history = manager.query.mock.calls.find(([sql]) => sql.includes('INSERT INTO public.task_history'));
+    expect(JSON.parse(history?.[1]?.[4] as string)).toEqual({ status: 'ACCEPTED', note: 'Đã tiếp nhận' });
+  });
+});
+
+describe('WorkflowController accept request', () => {
+  const taskId = randomUUID();
+  const routeId = randomUUID();
+  const actor: TaskActor = { id: randomUUID(), organizationId: randomUUID(), departmentId: randomUUID(), roles: [] };
+  const task = { id: taskId, is_multi_department: true, organization_id: actor.organizationId, created_by: randomUUID(), assigned_by: randomUUID(), title: 'Công việc' };
+  const route = { id: routeId, route_type: 'DEPARTMENT', department_id: actor.departmentId, route_status: 'PENDING' };
+  const query = vi.fn(async (sql: string, _params?: unknown[]) => {
+    if (sql.includes('FROM public.tasks WHERE')) return [task];
+    if (sql.includes('FROM public.task_workflow_routes WHERE')) return [route];
+    if (sql.includes('FROM public.task_department_managers')) return [{ id: actor.id }];
+    if (sql.includes('SELECT full_name FROM public.users')) return [{ full_name: 'Lãnh đạo phòng' }];
+    return [];
+  });
+  let app: INestApplication;
+
+  beforeAll(async () => {
+    const db = {
+      transaction: async (callback: (manager: EntityManager) => Promise<unknown>) =>
+        callback({ query } as unknown as EntityManager),
+    } as unknown as DataSource;
+    const security = { actor: vi.fn().mockResolvedValue(actor) } as unknown as TaskSecurityService;
+    const module = await Test.createTestingModule({
+      controllers: [WorkflowController],
+      providers: [
+        { provide: WorkflowService, useValue: new WorkflowService(db, security) },
+        { provide: TaskSecurityService, useValue: security },
+        { provide: TasksService, useValue: {} },
+      ],
+    }).overrideGuard(JwtAuthGuard).useValue({ canActivate: () => true }).compile();
+    app = module.createNestApplication();
+    app.setGlobalPrefix('api');
+    app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
+    await app.init();
+  });
+
+  beforeEach(() => { query.mockClear(); });
+  afterAll(async () => { await app.close(); });
+
+  it('accepts a route with a note and records it in the acceptance history', async () => {
+    const response = await request(app.getHttpServer())
+      .post(`/api/tasks/${taskId}/accept`)
+      .send({ routeId, note: 'Đã tiếp nhận' })
+      .expect(201);
+    expect(response.body).toEqual({ accepted: true, routeId });
+    const history = query.mock.calls.find(([sql]) => sql.includes('INSERT INTO public.task_history'));
+    expect(JSON.parse(history?.[1]?.[4] as string)).toEqual({ routeId, status: 'ACCEPTED', note: 'Đã tiếp nhận' });
+  });
+
+  it('accepts requests without a note and still requires the route ID', async () => {
+    await request(app.getHttpServer()).post(`/api/tasks/${taskId}/accept`).send({ routeId }).expect(201);
+    await request(app.getHttpServer()).post(`/api/tasks/${taskId}/accept`).send({ note: 'Đã tiếp nhận' }).expect(400);
+  });
+
+  it.each([{ note: 123 }, { note: 'a'.repeat(2001) }, { other: true }])(
+    'rejects invalid acceptance data',
+    async invalid => {
+      await request(app.getHttpServer()).post(`/api/tasks/${taskId}/accept`).send({ routeId, ...invalid }).expect(400);
+      expect(query).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('WorkflowService department route notifications', () => {

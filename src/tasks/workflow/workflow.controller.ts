@@ -12,7 +12,7 @@ import { TaskSecurityService } from '../security/task-security.service';
 import { TasksService } from '../tasks.service';
 import { WorkflowService } from './workflow.service';
 import {
-  DelegateTaskDto, ReviewTaskDto, RouteTaskDto, SubmitTaskDto,
+  AcceptTaskDto, DelegateTaskDto, ReviewTaskDto, RouteTaskDto, SubmitTaskDto,
 } from './workflow.dto';
 
 const TASK_VIEW_PERMISSIONS = [
@@ -44,7 +44,8 @@ export class WorkflowController {
         if (!(error instanceof ForbiddenException)) throw error;
       }
     }
-    if (await this.security.canViewDepartment(actor, actor.departmentId)) return actor;
+    if (await this.security.canViewDepartment(actor, actor.departmentId) ||
+      await this.security.isDepartmentManager(actor)) return actor;
     throw new ForbiddenException(
       `Thiếu một trong các quyền: ${permissions.join(', ')}`,
     );
@@ -68,9 +69,9 @@ export class WorkflowController {
   }
 
   @Post(':id/accept')
-  async accept(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+  async accept(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: AcceptTaskDto) {
     // Không tạo quyền TASK_ACCEPT mới; Service PHẢI xác nhận đúng người nhận.
-    return this.service.accept(await this.security.actor(user), id);
+    return this.service.accept(await this.security.actor(user), id, dto?.routeId, dto?.note);
   }
 
   @Post(':id/delegate')
