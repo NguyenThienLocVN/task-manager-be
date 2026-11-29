@@ -19,8 +19,9 @@ export class CreateTaskDto {
   @IsOptional() @IsBoolean() isImportant?: boolean;
   @IsOptional() @IsBoolean() isConfidential?: boolean;
   @ValidateIf((_object, value) => value !== undefined) @IsArray() @ArrayNotEmpty() @ArrayUnique() @IsUUID(undefined, { each: true }) departmentIds?: string[];
+  @ValidateIf((_object, value) => value !== undefined) @IsUUID() mainDepartmentId?: string;
 }
-export class UpdateTaskDto extends PartialType(OmitType(CreateTaskDto, ['departmentIds'] as const)) {
+export class UpdateTaskDto extends PartialType(OmitType(CreateTaskDto, ['departmentIds', 'mainDepartmentId'] as const)) {
   @IsOptional() @IsString() result?: string;
 }
 export class QueryTasksDto {

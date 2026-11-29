@@ -57,11 +57,19 @@ export class TasksService {
   async create(actor: Actor, dto: CreateTaskDto) {
     if (dto.organizationId !== this.org(actor)) throw new ForbiddenException('Cross-organization write blocked');
     if (dto.startDate && dto.dueDate && dto.startDate > dto.dueDate) throw new BadRequestException('dueDate before startDate');
+    const departments = dto.departmentIds;
+    const requestedMain = dto.mainDepartmentId;
+    if (requestedMain !== undefined && (!departments || !departments.some(id => id.toLowerCase() === requestedMain.toLowerCase()))) {
+      throw new BadRequestException('mainDepartmentId must be one of departmentIds');
+    }
+    if (departments && departments.length > 1 && !dto.mainDepartmentId) {
+      throw new BadRequestException('mainDepartmentId is required when assigning multiple departments');
+    }
+    const mainDepartmentId = requestedMain ?? (departments?.length === 1 ? departments[0] : undefined);
     return this.db.transaction(async m => {
       if (dto.parentTaskId) {const parent=await this.task(m, actor, dto.parentTaskId);await this.canRead(m,actor,parent);}
-      const departments = dto.departmentIds;
       if (departments !== undefined) {
-        if (!departments.length || new Set(departments).size !== departments.length) throw new BadRequestException('Invalid departments');
+        if (!departments.length || new Set(departments.map(id => id.toLowerCase())).size !== departments.length) throw new BadRequestException('Invalid departments');
         const valid = await m.query(
           'SELECT id FROM public.departments WHERE id=ANY($1::uuid[]) AND organization_id=$2 AND is_active=true',
           [departments, this.org(actor)],
@@ -80,9 +88,9 @@ export class TasksService {
         const recipients: string[] = [];
         for (const departmentId of departments) {
           const route = await m.query(`INSERT INTO public.task_workflow_routes
-            (task_id,route_type,department_id,issued_by,is_multi_department,work_status)
-            VALUES($1,'DEPARTMENT',$2,$3,true,'ASSIGNED') RETURNING *`,
-          [rows[0].id, departmentId, actor.id]);
+            (task_id,route_type,department_id,issued_by,is_multi_department,work_status,department_role)
+            VALUES($1,'DEPARTMENT',$2,$3,true,'ASSIGNED',$4) RETURNING *`,
+          [rows[0].id, departmentId, actor.id, departmentId.toLowerCase() === mainDepartmentId?.toLowerCase() ? 'MAIN' : 'COORDINATE']);
           routes.push(route[0]);
           const leaders = await departmentRecipients(m, departmentId, this.org(actor));
           if (!leaders.length) departmentsWithoutLeaders.push(departmentId);

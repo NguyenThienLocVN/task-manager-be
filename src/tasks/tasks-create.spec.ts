@@ -1,4 +1,4 @@
-import { ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { randomUUID } from 'node:crypto';
@@ -7,6 +7,8 @@ import { CreateTaskDto } from './dto/tasks.dto';
 import { TaskSecurityService } from './security/task-security.service';
 import { TasksController } from './tasks.controller';
 import { TasksService } from './tasks.service';
+import type { DataSource, EntityManager } from 'typeorm';
+import type { MailService } from '../mail/mail.service';
 
 describe('creating tasks with department routing', () => {
   it('requires TASK_ASSIGN as well as TASK_CREATE only when departments are supplied', async () => {
@@ -33,4 +35,39 @@ describe('creating tasks with department routing', () => {
       expect((await validate(dto)).some(error => error.property === 'departmentIds')).toBe(true);
     },
   );
+
+  it.each([null, 'invalid'])('rejects invalid mainDepartmentId %j', async mainDepartmentId => {
+    const dto = plainToInstance(CreateTaskDto, { title: 'Task', organizationId: randomUUID(), mainDepartmentId });
+    expect((await validate(dto)).some(error => error.property === 'mainDepartmentId')).toBe(true);
+  });
+
+  it('requires a selected main department belonging to the assigned departments', async () => {
+    const org = randomUUID();
+    const actor = { id: randomUUID(), organizationId: org, departmentId: null, roles: [] };
+    const ids = [randomUUID(), randomUUID()];
+    const transaction = vi.fn();
+    const service = new TasksService({ transaction } as unknown as DataSource, {} as TaskSecurityService, {} as MailService);
+    const dto = { title: 'Task', organizationId: org, departmentIds: ids };
+    await expect(service.create(actor, dto)).rejects.toBeInstanceOf(BadRequestException);
+    await expect(service.create(actor, { ...dto, mainDepartmentId: randomUUID() })).rejects.toBeInstanceOf(BadRequestException);
+    await expect(service.create(actor, { title: 'Task', organizationId: org, mainDepartmentId: ids[0] })).rejects.toBeInstanceOf(BadRequestException);
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it('assigns the selected main role without depending on UUID casing', async () => {
+    const org = randomUUID();
+    const actor = { id: randomUUID(), organizationId: org, departmentId: null, roles: [] };
+    const ids = [randomUUID(), randomUUID()];
+    const query = vi.fn(async (sql: string, params?: unknown[]) => {
+      if (sql.includes('FROM public.departments WHERE')) return ids.map(id => ({ id }));
+      if (sql.includes('INSERT INTO public.tasks')) return [{ id: randomUUID(), due_date: null }];
+      if (sql.includes('SELECT full_name')) return [{ full_name: 'Issuer' }];
+      if (sql.includes('INSERT INTO public.task_workflow_routes')) return [{ department_role: params?.[3] }];
+      return [];
+    });
+    const db = { transaction: (callback: (manager: EntityManager) => Promise<unknown>) => callback({ query } as unknown as EntityManager) } as unknown as DataSource;
+    const service = new TasksService(db, {} as TaskSecurityService, {} as MailService);
+    const result = await service.create(actor, { title: 'Task', organizationId: org, departmentIds: ids, mainDepartmentId: ids[1].toUpperCase() });
+    expect(result.routes.map((route: { department_role: string }) => route.department_role)).toEqual(['COORDINATE', 'MAIN']);
+  });
 });

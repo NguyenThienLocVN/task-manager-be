@@ -80,11 +80,12 @@ describe.skipIf(!process.env.TASK_TEST_DB_SOCKET)('multi-department tasks with P
   });
 
   it('creates one task, notifies each leader once, and processes each route independently', async () => {
-    const dto = { title: 'Shared task', organizationId: org, dueDate: '2027-01-01', departmentIds: departments };
+    const dto = { title: 'Shared task', organizationId: org, dueDate: '2027-01-01', departmentIds: departments, mainDepartmentId: departments[1] };
     const task = await tasks.create(issuer, dto);
     createdTaskId = task.id;
     expect(task.is_multi_department).toBe(true);
     expect(task.routes).toHaveLength(3);
+    expect(task.routes.map((r: { department_role: string }) => r.department_role)).toEqual(['COORDINATE', 'MAIN', 'COORDINATE']);
     expect(task.departmentsWithoutLeaders).toEqual([departments[2]]);
     const notices = await db.query(`SELECT user_id FROM public.notifications WHERE task_id=$1 AND notification_type='TASK_ROUTED'`, [task.id]);
     expect(notices.map((row: { user_id: string }) => row.user_id).sort()).toEqual([...managers, issuerId].sort());
@@ -117,7 +118,7 @@ describe.skipIf(!process.env.TASK_TEST_DB_SOCKET)('multi-department tasks with P
 
     const routes = await workflow.routes(issuer, task.id);
     expect(routes.find((r: { id: string }) => r.id === routeA.id)).toMatchObject({ work_status: 'COMPLETED', result: 'A', responsible_user_id: staff[0] });
-    expect(routes.find((r: { id: string }) => r.id === routeB.id)).toMatchObject({ work_status: 'IN_PROGRESS', result: 'B', responsible_user_id: staff[1] });
+    expect(routes.find((r: { id: string }) => r.id === routeB.id)).toMatchObject({ work_status: 'IN_PROGRESS', result: 'B', responsible_user_id: staff[1], department_role: 'MAIN' });
     const detail = await tasks.get(issuer, task.id);
     expect(detail.status).toBe('COMPLETED');
     expect(detail.resultFiles).toHaveLength(2);
@@ -134,7 +135,7 @@ describe.skipIf(!process.env.TASK_TEST_DB_SOCKET)('multi-department tasks with P
   it('rejects invalid or cross-organization departments without creating a task', async () => {
     const title = randomUUID();
     await expect(tasks.create(issuer, {
-      title, organizationId: org, dueDate: '2027-01-01', departmentIds: [departments[0], foreignDepartment],
+      title, organizationId: org, dueDate: '2027-01-01', departmentIds: [departments[0], foreignDepartment], mainDepartmentId: departments[0],
     })).rejects.toBeInstanceOf(BadRequestException);
     expect(await db.query('SELECT id FROM public.tasks WHERE title=$1', [title])).toEqual([]);
   });
@@ -144,7 +145,8 @@ describe.skipIf(!process.env.TASK_TEST_DB_SOCKET)('multi-department tasks with P
     createdTaskId = task.id;
     expect(task.is_multi_department).toBe(false);
     expect(task.status).toBe('NEW');
-    await workflow.route(issuer, task.id, { routeType: 'DEPARTMENT', departmentId: departments[0] });
+    const route = await workflow.route(issuer, task.id, { routeType: 'DEPARTMENT', departmentId: departments[0] });
+    expect(route.department_role).toBe('MAIN');
     await workflow.accept(actor(managers[0], departments[0]), task.id);
     await workflow.delegate(actor(managers[0], departments[0]), task.id, { assigneeId: staff[0] });
     await workflow.submit(actor(staff[0], departments[0]), task.id, { result: 'Legacy result' });
@@ -172,17 +174,33 @@ describe.skipIf(!process.env.TASK_TEST_DB_SOCKET)('multi-department tasks with P
     app.setGlobalPrefix('api');
     app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
     await app.init();
-    const payload = { title: 'HTTP shared task', organizationId: org, dueDate: '2027-01-01', departmentIds: departments.slice(0, 2) };
+    const payload = { title: 'HTTP shared task', organizationId: org, dueDate: '2027-01-01', departmentIds: departments.slice(0, 2), mainDepartmentId: departments[1] };
     await request(app.getHttpServer()).post('/api/tasks').send({ ...payload, departmentIds: null }).expect(400);
+    const { mainDepartmentId: _mainDepartmentId, ...withoutMain } = payload;
+    await request(app.getHttpServer()).post('/api/tasks').send(withoutMain).expect(400);
+    await request(app.getHttpServer()).post('/api/tasks').send({ ...payload, mainDepartmentId: departments[2] }).expect(400);
+    await request(app.getHttpServer()).post('/api/tasks').send({ ...payload, mainDepartmentId: null }).expect(400);
     const created = await request(app.getHttpServer()).post('/api/tasks').send(payload).expect(201);
     createdTaskId = created.body.id;
     expect(created.body.routes).toHaveLength(2);
+    expect(created.body.routes.map((r: { department_role: string }) => r.department_role)).toEqual(['COORDINATE', 'MAIN']);
     httpActor = actor(managers[0], departments[0]);
     await request(app.getHttpServer()).post(`/api/tasks/${created.body.id}/accept`).send({}).expect(400);
     await request(app.getHttpServer()).post(`/api/tasks/${created.body.id}/accept`).send({ routeId: created.body.routes[0].id, note: 'Đã tiếp nhận' }).expect(201);
     const history = await db.query(`SELECT new_value FROM public.task_history WHERE task_id=$1 AND action='ACCEPT'`, [created.body.id]);
     expect(history[0].new_value).toMatchObject({ routeId: created.body.routes[0].id, status: 'ACCEPTED', note: 'Đã tiếp nhận' });
     await tasks.delete(issuer, created.body.id);
+    createdTaskId = undefined;
+  });
+
+  it('defaults the only selected department to MAIN', async () => {
+    const task = await tasks.create(issuer, {
+      title: 'One department', organizationId: org, dueDate: '2027-01-01', departmentIds: [departments[0]],
+    });
+    createdTaskId = task.id;
+    expect(task.routes).toHaveLength(1);
+    expect(task.routes[0].department_role).toBe('MAIN');
+    await tasks.delete(issuer, task.id);
     createdTaskId = undefined;
   });
 });

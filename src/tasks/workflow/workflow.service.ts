@@ -61,8 +61,8 @@ export class WorkflowService {
   }else if(dto.assigneeId)throw new BadRequestException('Department route must not include assigneeId');
   await m.query(`UPDATE public.task_workflow_routes SET route_status='SUPERSEDED' WHERE task_id=$1 AND route_status IN ('PENDING','ACCEPTED')`,[id]);
   await m.query('UPDATE public.task_assignments SET is_active=false WHERE task_id=$1 AND is_active=true',[id]);
-  const rows=await m.query(`INSERT INTO public.task_workflow_routes(task_id,route_type,department_id,assignee_id,issued_by,note)
-   VALUES($1,$2,$3,$4,$5,$6) RETURNING *`,[id,dto.routeType,dto.departmentId,dto.assigneeId??null,a.id,dto.note??null]);
+  const rows=await m.query(`INSERT INTO public.task_workflow_routes(task_id,route_type,department_id,assignee_id,issued_by,note,department_role)
+   VALUES($1,$2,$3,$4,$5,$6,'MAIN') RETURNING *`,[id,dto.routeType,dto.departmentId,dto.assigneeId??null,a.id,dto.note??null]);
   await m.query(`UPDATE public.tasks SET department_id=$2,responsible_user_id=$3,status='ASSIGNED',updated_at=now()
    WHERE id=$1`,[id,dto.departmentId,dto.routeType==='DIRECT'?dto.assigneeId:null]);
   if(dto.routeType==='DIRECT')await m.query(`INSERT INTO public.task_assignments(task_id,user_id,assignment_type,assigned_by,assigned_at,note,is_active)

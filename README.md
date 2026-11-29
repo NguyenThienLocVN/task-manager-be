@@ -55,11 +55,16 @@ Apply `database/migrations/20261128_multi_department_tasks.sql` before deploying
   "departmentIds": [
     "00000000-0000-4000-8000-000000000002",
     "00000000-0000-4000-8000-000000000003"
-  ]
+  ],
+  "mainDepartmentId": "00000000-0000-4000-8000-000000000002"
 }
 ```
 
 Creating with `departmentIds` requires both `TASK_CREATE` and `TASK_ASSIGN`. All departments must be active and belong to the organization; validation, task/route creation, history and notifications are transactional. The response includes `routes` (one per department, with its `id`), and `departmentsWithoutLeaders` for departments without an eligible recipient. Assignment still succeeds for these departments. Active, unlocked users mapped in `task_department_managers` or holding the active `LANH_DAO_PHONG` role in the department receive an internal `TASK_ROUTED` notification. Recipients are deduplicated, including when the issuer is a leader; no email is sent.
+
+Apply `database/migrations/20261129_department_assignment_role.sql` before deploying this version. When assigning multiple departments, `mainDepartmentId` is required and must be one of `departmentIds`. When assigning exactly one department it defaults to that department. Requests without `departmentIds` must not supply `mainDepartmentId`. This changes the create contract for older clients that assign multiple departments.
+
+Each route's `department_role` is `MAIN` (phụ trách chính), `COORDINATE` (phối hợp), or `null` (chưa xác định). It is returned in the create response, `GET /api/tasks/{id}/routes`, and the workflow inbox. It is a display label only and does not change permissions, notifications, or processing. Existing multi-department tasks with multiple active routes retain `null` because the main department is unknown; existing single-department routes are marked `MAIN`. The legacy `/route` endpoint also creates a `MAIN` route.
 
 Use the route `id` as `routeId` in the JSON body of `POST /api/tasks/{id}/accept`, `/delegate`, `/progress`, `/submit-review` and `/review`. For multipart submission, send `routeId` as a text field. Each route has its own `work_status`, responsible user, progress, result and result file. The existing `GET /api/tasks/{id}/routes` returns these fields; task details list files with their `routeId` and existing download URLs. `POST /api/tasks/{id}/remind?routeId=...` targets that route's responsible user. Existing single-department tasks continue to use their existing requests without `routeId`; `/route` cannot replace the routes of a shared task.
 
