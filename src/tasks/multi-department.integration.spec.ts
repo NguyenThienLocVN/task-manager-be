@@ -1,13 +1,13 @@
 import { BadRequestException, ForbiddenException, type INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { randomUUID } from 'node:crypto';
-import { writeFile } from 'node:fs/promises';
+import { access, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { DataSource } from 'typeorm';
 import request from 'supertest';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
-import { TEMP_DIR } from '../documents/file-storage';
+import { deleteStoredFile, multerOptions, STORAGE_DIR, TEMP_DIR } from '../documents/file-storage';
 import { MailService } from '../mail/mail.service';
 import { TaskSecurityService, type TaskActor } from './security/task-security.service';
 import { TasksService } from './tasks.service';
@@ -123,7 +123,9 @@ describe.skipIf(!process.env.TASK_TEST_DB_SOCKET)('multi-department tasks with P
     expect(detail.status).toBe('COMPLETED');
     expect(detail.resultFiles).toHaveLength(2);
     expect(detail.resultFiles.map((f: { routeId: string }) => f.routeId)).toEqual(expect.arrayContaining([routeA.id, routeB.id]));
+    const previousFile = (await db.query('SELECT storage_key FROM public.task_result_files WHERE task_id=$1 AND route_id=$2', [task.id, routeB.id]))[0];
     await workflow.submit(actor(staff[1], departments[1]), task.id, { routeId: routeB.id, result: 'B revised' }, await file('b-revised.pdf'));
+    await deleteStoredFile(previousFile.storage_key);
     const updated = await tasks.get(issuer, task.id);
     expect(updated.resultFiles.map((f: { fileName: string }) => f.fileName).sort()).toEqual(['a.pdf', 'b-revised.pdf']);
     const report = await tasks.report(issuer, { departmentId: departments[0] });
@@ -201,6 +203,105 @@ describe.skipIf(!process.env.TASK_TEST_DB_SOCKET)('multi-department tasks with P
     expect(task.routes).toHaveLength(1);
     expect(task.routes[0].department_role).toBe('MAIN');
     await tasks.delete(issuer, task.id);
+    createdTaskId = undefined;
+  });
+
+  it('creates a shared task with an uploaded source, protects download, and removes it on deletion', async () => {
+    if (!app) throw new Error('HTTP application not initialized');
+    httpActor = issuer;
+    const pdf = Buffer.from('%PDF-1.4 source document');
+    const created = await request(app.getHttpServer())
+      .post('/api/tasks')
+      .field('title', 'Uploaded source')
+      .field('organizationId', org)
+      .field('dueDate', '2027-01-01')
+      .field('departmentIds', departments[0])
+      .field('departmentIds', departments[1])
+      .field('mainDepartmentId', departments[1])
+      .field('priority', '2')
+      .field('isImportant', 'false')
+      .attach('file', pdf, 'nguon.pdf')
+      .expect(201);
+    createdTaskId = created.body.id;
+    expect(created.body.priority).toBe('2');
+    expect(created.body.is_important).toBe(false);
+    expect(created.body.routes.map((r: { department_role: string }) => r.department_role)).toEqual(['COORDINATE', 'MAIN']);
+    expect(created.body.sourceFile).toMatchObject({ fileName: 'nguon.pdf', mimeType: 'application/pdf', downloadUrl: `/api/tasks/${created.body.id}/source-file` });
+    const file = (await db.query('SELECT storage_key FROM public.task_source_files WHERE task_id=$1', [created.body.id]))[0];
+    const detail = await request(app.getHttpServer()).get(`/api/tasks/${created.body.id}`).expect(200);
+    expect(detail.body.sourceFile).toMatchObject({ fileName: 'nguon.pdf' });
+    expect(detail.body.sourceFile.storageKey).toBeUndefined();
+    const downloaded = await request(app.getHttpServer()).get(`/api/tasks/${created.body.id}/source-file`).expect(200);
+    expect(downloaded.body).toEqual(pdf);
+    httpActor = actor(staff[0], departments[0]);
+    await request(app.getHttpServer()).get(`/api/tasks/${created.body.id}/source-file`).expect(403);
+    httpActor = issuer;
+    await request(app.getHttpServer()).patch(`/api/tasks/${created.body.id}`).send({ documentId: randomUUID() }).expect(400);
+    await tasks.delete(issuer, created.body.id);
+    createdTaskId = undefined;
+    await expect(access(join(STORAGE_DIR, file.storage_key))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('links an existing incoming document or rejects a conflicting upload', async () => {
+    if (!app) throw new Error('HTTP application not initialized');
+    httpActor = issuer;
+    const documentId = randomUUID();
+    await db.query(`INSERT INTO public.documents(id,title,received_by) VALUES($1,'Incoming document',$2)`, [documentId, issuerId]);
+    const created = await request(app.getHttpServer()).post('/api/tasks').send({
+      title: 'Linked source', organizationId: org, dueDate: '2027-01-01', documentId,
+    }).expect(201);
+    createdTaskId = created.body.id;
+    expect(created.body.document_id).toBe(documentId);
+    const detail = await request(app.getHttpServer()).get(`/api/tasks/${created.body.id}`).expect(200);
+    expect(detail.body.sourceFile).toBeNull();
+    await request(app.getHttpServer()).post('/api/tasks')
+      .field('title', 'Conflicting source').field('organizationId', org).field('dueDate', '2027-01-01')
+      .field('documentId', documentId).attach('file', Buffer.from('%PDF-1.4 source'), 'source.pdf').expect(400);
+    await tasks.delete(issuer, created.body.id);
+    createdTaskId = undefined;
+    expect(await db.query('SELECT id FROM public.documents WHERE id=$1', [documentId])).toHaveLength(1);
+    await db.query('DELETE FROM public.documents WHERE id=$1', [documentId]);
+  });
+
+  it('removes temporary uploads when request validation fails', async () => {
+    if (!app) throw new Error('HTTP application not initialized');
+    httpActor = issuer;
+    let path: string | undefined;
+    const storage = multerOptions.storage;
+    const handleFile = storage._handleFile.bind(storage);
+    const handle = vi.spyOn(storage, '_handleFile').mockImplementation((req, file, callback) =>
+      handleFile(req, file, (error, info) => {
+        path = info?.path;
+        callback(error, info);
+      }),
+    );
+    try {
+      await request(app.getHttpServer()).post('/api/tasks')
+        .field('organizationId', org)
+        .field('dueDate', '2027-01-01')
+        .field('isImportant', 'invalid')
+        .attach('file', Buffer.from('%PDF-1.4 invalid request'), 'source.pdf')
+        .expect(400);
+      if (!path) throw new Error('Temporary file was not cleaned');
+      await expect(access(path)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      handle.mockRestore();
+    }
+  });
+
+  it('rejects invalid source files and accepts a single multipart department', async () => {
+    if (!app) throw new Error('HTTP application not initialized');
+    httpActor = issuer;
+    await request(app.getHttpServer()).post('/api/tasks')
+      .field('title', 'Invalid file').field('organizationId', org).field('dueDate', '2027-01-01')
+      .attach('file', Buffer.from('not a pdf'), 'invalid.pdf').expect(400);
+    expect(await db.query('SELECT id FROM public.tasks WHERE title=$1', ['Invalid file'])).toEqual([]);
+    const created = await request(app.getHttpServer()).post('/api/tasks')
+      .field('title', 'One department upload').field('organizationId', org).field('dueDate', '2027-01-01')
+      .field('departmentIds', departments[0]).attach('file', Buffer.from('%PDF-1.4 single'), 'single.pdf').expect(201);
+    createdTaskId = created.body.id;
+    expect(created.body.routes[0].department_role).toBe('MAIN');
+    await tasks.delete(issuer, created.body.id);
     createdTaskId = undefined;
   });
 });

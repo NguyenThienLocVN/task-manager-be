@@ -2,6 +2,9 @@ import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { randomUUID } from 'node:crypto';
+import { access, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import type { AuthUser } from '../auth/interfaces/auth-user.interface';
 import { CreateTaskDto } from './dto/tasks.dto';
 import { TaskSecurityService } from './security/task-security.service';
@@ -9,6 +12,7 @@ import { TasksController } from './tasks.controller';
 import { TasksService } from './tasks.service';
 import type { DataSource, EntityManager } from 'typeorm';
 import type { MailService } from '../mail/mail.service';
+import { STORAGE_DIR, TEMP_DIR } from '../documents/file-storage';
 
 describe('creating tasks with department routing', () => {
   it('requires TASK_ASSIGN as well as TASK_CREATE only when departments are supplied', async () => {
@@ -69,5 +73,33 @@ describe('creating tasks with department routing', () => {
     const service = new TasksService(db, {} as TaskSecurityService, {} as MailService);
     const result = await service.create(actor, { title: 'Task', organizationId: org, departmentIds: ids, mainDepartmentId: ids[1].toUpperCase() });
     expect(result.routes.map((route: { department_role: string }) => route.department_role)).toEqual(['COORDINATE', 'MAIN']);
+  });
+
+  it('removes the stored source and temporary file if the transaction fails', async () => {
+    const org = randomUUID();
+    const actor = { id: randomUUID(), organizationId: org, departmentId: null, roles: [] };
+    const path = join(TEMP_DIR, `${randomUUID()}.tmp`);
+    const bytes = Buffer.from('%PDF-1.4 source rollback');
+    await writeFile(path, bytes);
+    const file: Express.Multer.File = {
+      fieldname: 'file', originalname: 'source.pdf', encoding: '7bit', mimetype: 'application/pdf',
+      size: bytes.length, path, destination: TEMP_DIR, filename: '', buffer: Buffer.alloc(0), stream: Readable.from(bytes),
+    };
+    let storageKey: string | undefined;
+    const query = vi.fn(async (sql: string, params?: unknown[]) => {
+      if (sql.includes('INSERT INTO public.tasks')) return [{ id: randomUUID() }];
+      if (sql.includes('INSERT INTO public.task_source_files')) {
+        storageKey = params?.[3] as string;
+        throw new Error('Database insert failed');
+      }
+      return [];
+    });
+    const db = { transaction: (callback: (manager: EntityManager) => Promise<unknown>) => callback({ query } as unknown as EntityManager) } as unknown as DataSource;
+    const service = new TasksService(db, {} as TaskSecurityService, {} as MailService);
+
+    await expect(service.create(actor, { title: 'Task', organizationId: org }, file)).rejects.toThrow('Database insert failed');
+    if (!storageKey) throw new Error('Source file was not stored');
+    await expect(access(join(STORAGE_DIR, storageKey))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(access(path)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });

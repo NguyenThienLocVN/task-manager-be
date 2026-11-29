@@ -1,11 +1,12 @@
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
+import { unlink } from 'node:fs/promises';
 import { CommentDto, CreateTaskDto, ProgressDto, QueryTasksDto, UpdateTaskDto } from './dto/tasks.dto';
 import type { TaskActor as Actor } from './security/task-security.service';
 import { notifyUsers, NotificationType } from '../notifications/notification.helper';
 import { TaskSecurityService } from './security/task-security.service';
 import { MailService } from '../mail/mail.service';
-import { deleteStoredFile } from '../documents/file-storage';
+import { deleteStoredFile, persistFile } from '../documents/file-storage';
 import { departmentRecipients, routeNotificationContent } from './workflow/department-recipients';
 
 
@@ -14,6 +15,7 @@ const snake = (name: string) => name.replace(/[A-Z]/g, c => '_' + c.toLowerCase(
 const allowedChildTables = ['task_assignments', 'task_progress', 'task_comments', 'task_history'] as const;
 @Injectable()
 export class TasksService {
+  private readonly logger = new Logger(TasksService.name);
   constructor(
     private readonly db: DataSource,
     private readonly security: TaskSecurityService,
@@ -54,60 +56,82 @@ export class TasksService {
   private assertManager(actor: Actor, task: any) {
     if (actor.id !== task.created_by && actor.id !== task.assigned_by) throw new ForbiddenException('Chỉ người tạo/giao được chỉnh sửa');
   }
-  async create(actor: Actor, dto: CreateTaskDto) {
-    if (dto.organizationId !== this.org(actor)) throw new ForbiddenException('Cross-organization write blocked');
-    if (dto.startDate && dto.dueDate && dto.startDate > dto.dueDate) throw new BadRequestException('dueDate before startDate');
-    const departments = dto.departmentIds;
-    const requestedMain = dto.mainDepartmentId;
-    if (requestedMain !== undefined && (!departments || !departments.some(id => id.toLowerCase() === requestedMain.toLowerCase()))) {
-      throw new BadRequestException('mainDepartmentId must be one of departmentIds');
-    }
-    if (departments && departments.length > 1 && !dto.mainDepartmentId) {
-      throw new BadRequestException('mainDepartmentId is required when assigning multiple departments');
-    }
-    const mainDepartmentId = requestedMain ?? (departments?.length === 1 ? departments[0] : undefined);
-    return this.db.transaction(async m => {
-      if (dto.parentTaskId) {const parent=await this.task(m, actor, dto.parentTaskId);await this.canRead(m,actor,parent);}
-      if (departments !== undefined) {
-        if (!departments.length || new Set(departments.map(id => id.toLowerCase())).size !== departments.length) throw new BadRequestException('Invalid departments');
-        const valid = await m.query(
-          'SELECT id FROM public.departments WHERE id=ANY($1::uuid[]) AND organization_id=$2 AND is_active=true',
-          [departments, this.org(actor)],
-        );
-        if (valid.length !== departments.length) throw new BadRequestException('Invalid department');
+  async create(actor: Actor, dto: CreateTaskDto, file?: Express.Multer.File) {
+    let stored: Awaited<ReturnType<typeof persistFile>> | undefined;
+    try {
+      if (file && dto.documentId) throw new BadRequestException('Choose either documentId or a source file');
+      if (dto.organizationId !== this.org(actor)) throw new ForbiddenException('Cross-organization write blocked');
+      if (dto.startDate && dto.dueDate && dto.startDate > dto.dueDate) throw new BadRequestException('dueDate before startDate');
+      const departments = dto.departmentIds;
+      const requestedMain = dto.mainDepartmentId;
+      if (requestedMain !== undefined && (!departments || !departments.some(id => id.toLowerCase() === requestedMain.toLowerCase()))) {
+        throw new BadRequestException('mainDepartmentId must be one of departmentIds');
       }
-      const rows = await m.query(`INSERT INTO public.tasks
-      (task_code,title,description,document_id,plan_id,parent_task_id,organization_id,department_id,assigned_by,responsible_user_id,start_date,due_date,priority,status,progress_percent,is_important,is_confidential,created_by,created_at,updated_at,is_multi_department)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$16,0,$14,$15,$9,NOW(),NOW(),$17) RETURNING *`,
-      [dto.taskCode ?? null,dto.title,dto.description ?? null,dto.documentId ?? null,dto.planId ?? null,dto.parentTaskId ?? null,dto.organizationId,null,actor.id,null,dto.startDate ?? null,dto.dueDate ?? null,dto.priority ?? 3,dto.isImportant ?? false,dto.isConfidential ?? false,departments ? 'ASSIGNED' : 'NEW',!!departments]);
-      if (departments) {
-        const issuers = await m.query('SELECT full_name FROM public.users WHERE id=$1 AND organization_id=$2', [actor.id, this.org(actor)]);
-        if (!issuers.length) throw new NotFoundException('Issuer not found');
-        const routes = [];
-        const departmentsWithoutLeaders: string[] = [];
-        const recipients: string[] = [];
-        for (const departmentId of departments) {
-          const route = await m.query(`INSERT INTO public.task_workflow_routes
-            (task_id,route_type,department_id,issued_by,is_multi_department,work_status,department_role)
-            VALUES($1,'DEPARTMENT',$2,$3,true,'ASSIGNED',$4) RETURNING *`,
-          [rows[0].id, departmentId, actor.id, departmentId.toLowerCase() === mainDepartmentId?.toLowerCase() ? 'MAIN' : 'COORDINATE']);
-          routes.push(route[0]);
-          const leaders = await departmentRecipients(m, departmentId, this.org(actor));
-          if (!leaders.length) departmentsWithoutLeaders.push(departmentId);
-          recipients.push(...leaders);
+      if (departments && departments.length > 1 && !dto.mainDepartmentId) {
+        throw new BadRequestException('mainDepartmentId is required when assigning multiple departments');
+      }
+      const mainDepartmentId = requestedMain ?? (departments?.length === 1 ? departments[0] : undefined);
+      return await this.db.transaction(async m => {
+        if (dto.parentTaskId) {const parent=await this.task(m, actor, dto.parentTaskId);await this.canRead(m,actor,parent);}
+        if (departments !== undefined) {
+          if (!departments.length || new Set(departments.map(id => id.toLowerCase())).size !== departments.length) throw new BadRequestException('Invalid departments');
+          const valid = await m.query(
+            'SELECT id FROM public.departments WHERE id=ANY($1::uuid[]) AND organization_id=$2 AND is_active=true',
+            [departments, this.org(actor)],
+          );
+          if (valid.length !== departments.length) throw new BadRequestException('Invalid department');
         }
-        await notifyUsers(m, {
-          actorId: actor.id, taskId: rows[0].id, recipientIds: recipients,
-          includeActor: true,
-          type: NotificationType.TASK_ROUTED, title: 'Bạn được giao công việc mới',
-          content: routeNotificationContent(dto.title, rows[0].due_date, issuers[0].full_name),
-        });
-        await m.query(`INSERT INTO public.task_history(task_id,action,performed_by,old_value,new_value,created_at)
-          VALUES($1,'ROUTE',$2,NULL,$3,NOW())`, [rows[0].id, actor.id, JSON.stringify(departments)]);
-        return { ...rows[0], routes, departmentsWithoutLeaders };
-      }
-      return rows[0];
-    });
+        const rows = await m.query(`INSERT INTO public.tasks
+        (task_code,title,description,document_id,plan_id,parent_task_id,organization_id,department_id,assigned_by,responsible_user_id,start_date,due_date,priority,status,progress_percent,is_important,is_confidential,created_by,created_at,updated_at,is_multi_department)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$16,0,$14,$15,$9,NOW(),NOW(),$17) RETURNING *`,
+        [dto.taskCode ?? null,dto.title,dto.description ?? null,dto.documentId ?? null,dto.planId ?? null,dto.parentTaskId ?? null,dto.organizationId,null,actor.id,null,dto.startDate ?? null,dto.dueDate ?? null,dto.priority ?? 3,dto.isImportant ?? false,dto.isConfidential ?? false,departments ? 'ASSIGNED' : 'NEW',!!departments]);
+        let sourceFile: { id: string; fileName: string; mimeType: string; fileSize: string; createdAt: Date; downloadUrl: string } | undefined;
+        if (file) {
+          stored = await persistFile(file, true);
+          const files = await m.query(`INSERT INTO public.task_source_files
+            (task_id,uploaded_by,file_name,storage_key,mime_type,file_size)
+            VALUES($1,$2,$3,$4,$5,$6) RETURNING id,file_name,mime_type,file_size,created_at`,
+          [rows[0].id, actor.id, stored.name, stored.key, stored.mime, stored.size]);
+          const source = files[0];
+          sourceFile = { id: source.id, fileName: source.file_name, mimeType: source.mime_type,
+            fileSize: source.file_size, createdAt: source.created_at, downloadUrl: `/api/tasks/${rows[0].id}/source-file` };
+        }
+        if (departments) {
+          const issuers = await m.query('SELECT full_name FROM public.users WHERE id=$1 AND organization_id=$2', [actor.id, this.org(actor)]);
+          if (!issuers.length) throw new NotFoundException('Issuer not found');
+          const routes = [];
+          const departmentsWithoutLeaders: string[] = [];
+          const recipients: string[] = [];
+          for (const departmentId of departments) {
+            const route = await m.query(`INSERT INTO public.task_workflow_routes
+              (task_id,route_type,department_id,issued_by,is_multi_department,work_status,department_role)
+              VALUES($1,'DEPARTMENT',$2,$3,true,'ASSIGNED',$4) RETURNING *`,
+            [rows[0].id, departmentId, actor.id, departmentId.toLowerCase() === mainDepartmentId?.toLowerCase() ? 'MAIN' : 'COORDINATE']);
+            routes.push(route[0]);
+            const leaders = await departmentRecipients(m, departmentId, this.org(actor));
+            if (!leaders.length) departmentsWithoutLeaders.push(departmentId);
+            recipients.push(...leaders);
+          }
+          await notifyUsers(m, {
+            actorId: actor.id, taskId: rows[0].id, recipientIds: recipients,
+            includeActor: true,
+            type: NotificationType.TASK_ROUTED, title: 'Bạn được giao công việc mới',
+            content: routeNotificationContent(dto.title, rows[0].due_date, issuers[0].full_name),
+          });
+          await m.query(`INSERT INTO public.task_history(task_id,action,performed_by,old_value,new_value,created_at)
+            VALUES($1,'ROUTE',$2,NULL,$3,NOW())`, [rows[0].id, actor.id, JSON.stringify(departments)]);
+          return { ...rows[0], routes, departmentsWithoutLeaders, ...(sourceFile ? { sourceFile } : {}) };
+        }
+        return sourceFile ? { ...rows[0], sourceFile } : rows[0];
+      });
+    } catch (error) {
+      if (stored) await deleteStoredFile(stored.key);
+      throw error;
+    } finally {
+      if (file) await unlink(file.path).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+    }
   }
   async get(actor: Actor, id: string) {
     const canViewAll = await this.canViewAllTasks(actor);
@@ -128,8 +152,15 @@ export class TasksService {
        FROM public.task_result_files WHERE task_id=$1 ORDER BY created_at DESC`,
       [id],
     );
+    const sources=await this.db.manager.query(
+      'SELECT id,file_name,mime_type,file_size,created_at FROM public.task_source_files WHERE task_id=$1',
+      [id],
+    );
+    const source=sources[0];
     return {
       ...t,
+      sourceFile: source ? { id: source.id, fileName: source.file_name, mimeType: source.mime_type,
+        fileSize: source.file_size, createdAt: source.created_at, downloadUrl: `/api/tasks/${id}/source-file` } : null,
       resultFiles: files.map((file: {
         id: string;
         file_name: string;
@@ -147,6 +178,14 @@ export class TasksService {
         ...(file.route_id ? { routeId: file.route_id } : {}),
       })),
     };
+  }
+  async sourceFile(actor: Actor, taskId: string) {
+    await this.get(actor, taskId);
+    const files = await this.db.manager.query(
+      'SELECT file_name,storage_key,mime_type FROM public.task_source_files WHERE task_id=$1', [taskId],
+    );
+    if (!files.length) throw new NotFoundException('Task source file not found');
+    return files[0];
   }
   async sendReminder(actor: Actor, id: string, routeId?: string) {
     const task = await this.task(this.db.manager, actor, id);
@@ -291,6 +330,10 @@ export class TasksService {
     return this.db.transaction(async m => {
       const old=await this.task(m,actor,id,true); this.assertManager(actor,old);
       if (['COMPLETED','CANCELLED'].includes(old.status)) throw new BadRequestException('Closed task');
+      if (dto.documentId) {
+        const source = await m.query('SELECT 1 FROM public.task_source_files WHERE task_id=$1', [id]);
+        if (source.length) throw new BadRequestException('Task already has a source file');
+      }
       const changes=Object.entries(dto).filter(([k,v]) => v!==undefined && editable.has(snake(k)));
       if (!changes.length) return old;
       const columns=changes.map(([k],i) => `${snake(k)}=$${i+2}`).join(', ');
@@ -328,17 +371,27 @@ export class TasksService {
       await m.query('DELETE FROM public.task_comments WHERE task_id=ANY($1::uuid[])', [taskIds]);
       await m.query('DELETE FROM public.task_history WHERE task_id=ANY($1::uuid[])', [taskIds]);
       await m.query('DELETE FROM public.notifications WHERE task_id=ANY($1::uuid[])', [taskIds]);
-      const files = await m.query(
+      const [files]: [{ storage_key: string }[], number] = await m.query(
         'DELETE FROM public.task_result_files WHERE task_id=ANY($1::uuid[]) RETURNING storage_key',
         [taskIds],
+      );
+      const [sourceFiles]: [{ storage_key: string }[], number] = await m.query(
+        'DELETE FROM public.task_source_files WHERE task_id=ANY($1::uuid[]) RETURNING storage_key', [taskIds],
       );
       await m.query('DELETE FROM public.task_workflow_routes WHERE task_id=ANY($1::uuid[])', [taskIds]);
       await m.query('DELETE FROM public.tasks WHERE id=ANY($1::uuid[])', [taskIds]);
 
-      return { files, result: { deleted: true, id, deletedCount: taskIds.length } };
+      return { files, sourceFiles, result: { deleted: true, id, deletedCount: taskIds.length } };
     });
     await Promise.all(
-      deleted.files.map((f: { storage_key: string }) => deleteStoredFile(f.storage_key).catch(() => undefined)),
+      deleted.files.map((f: { storage_key: string }) => deleteStoredFile(f.storage_key).catch(() => {
+        this.logger.warn('Unable to remove a task result file');
+      })),
+    );
+    await Promise.all(
+      deleted.sourceFiles.map((f: { storage_key: string }) => deleteStoredFile(f.storage_key).catch(() => {
+        this.logger.warn('Unable to remove a task source file');
+      })),
     );
     return deleted.result;
   }

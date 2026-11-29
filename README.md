@@ -41,6 +41,16 @@ Multipart uploads decode filenames as UTF-8 for both task result files and docum
 
 Apply `database/migrations/20261103_create_task_result_files.sql` before deploying this change. Uploaded files are stored using the existing local upload storage.
 
+## Task source document
+
+Apply `database/migrations/20261129_task_source_files.sql` before deploying. If migrations are run by a different database role, grant the backend role `SELECT, INSERT, DELETE` on `public.task_source_files`. Deploy compatible backend instances together.
+
+`POST /api/tasks` still accepts JSON and an optional `documentId` linking an existing document, or no source. The UI can select an existing incoming document from `GET /api/documents/inbox`. Alternatively, use `multipart/form-data` with the same task fields and one `file` field to upload a source file directly. Do not send both `documentId` and a file: the API rejects the request. The upload is attached only to the task and does not create an incoming document. It is separate from result attachments.
+
+Multipart scalar fields are text. Use `true`/`false` for `isImportant` and `isConfidential`, an integer for `priority`, and repeat the `departmentIds` field once per selected department. `mainDepartmentId` remains required when more than one department is selected. Files must be PDF, PNG, JPG, DOC, DOCX, XLS, or XLSX, at most 25 MB, with a matching file signature. DOCX/XLSX must be valid Office archives.
+
+The create response includes `sourceFile` when a file was uploaded; `GET /api/tasks/{id}` returns `sourceFile` metadata and `downloadUrl`, or `null` when there is no uploaded source. The existing `document_id` identifies a linked document. Download an uploaded source from `GET /api/tasks/{id}/source-file`; the existing task-view permission and task-access checks apply. The uploaded source cannot currently be replaced or removed separately; a task with one cannot be updated to link a `documentId`. Deleting the task deletes its uploaded source, but never deletes a linked document.
+
 ## Assigning one task to multiple departments
 
 Apply `database/migrations/20261128_multi_department_tasks.sql` before deploying the backend. The migration requires the existing task workflow and result-file tables and must be applied once, with a backup and the usual deployment precautions. It does not convert existing tasks. Deploy compatible backend instances together.

@@ -1,12 +1,17 @@
 import {
-  Body, Controller, Delete, ForbiddenException, Get, Param, ParseUUIDPipe,
-  Patch, Post, Query, UseGuards,
+  Body, CallHandler, Controller, Delete, ExecutionContext, ForbiddenException, Get, Injectable, NestInterceptor, Param, ParseUUIDPipe,
+  Patch, Post, Query, Res, StreamableFile, UploadedFile, UseGuards, UseInterceptors,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import type { Request, Response } from 'express';
+import { unlink } from 'node:fs/promises';
+import { catchError, from, mergeMap, throwError } from 'rxjs';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { AuthUser } from '../auth/interfaces/auth-user.interface';
 import { TaskSecurityService } from './security/task-security.service';
 import { TasksService } from './tasks.service';
+import { multerOptions, openStoredFile } from '../documents/file-storage';
 import {
   CommentDto, CreateTaskDto, ProgressDto, QueryTaskReportDto, QueryTasksDto, UpdateTaskDto,
 } from './dto/tasks.dto';
@@ -14,6 +19,36 @@ import {
 const TASK_VIEW_PERMISSIONS = [
   'TASK_VIEW_ALL', 'TASK_VIEW_DEPARTMENT', 'TASK_VIEW_ASSIGNED',
 ] as const;
+
+@Injectable()
+class CleanupFailedTaskUpload implements NestInterceptor {
+  intercept(context: ExecutionContext, next: CallHandler) {
+    const request = context.switchToHttp().getRequest<Request & { file?: Express.Multer.File }>();
+    return next.handle().pipe(catchError(error => {
+      if (!request.file) return throwError(() => error);
+      return from(unlink(request.file.path).catch((cleanupError: NodeJS.ErrnoException) => {
+        if (cleanupError.code !== 'ENOENT') throw cleanupError;
+      })).pipe(mergeMap(() => throwError(() => error)));
+    }));
+  }
+}
+
+@Injectable()
+class ParseTaskMultipartFields implements NestInterceptor {
+  intercept(context: ExecutionContext, next: CallHandler) {
+    const request = context.switchToHttp().getRequest<Request>();
+    if (request.is('multipart/form-data')) {
+      const body: Record<string, unknown> = request.body;
+      if (typeof body.departmentIds === 'string') body.departmentIds = [body.departmentIds];
+      if (typeof body.priority === 'string' && /^-?\d+$/.test(body.priority)) body.priority = Number(body.priority);
+      for (const key of ['isImportant', 'isConfidential']) {
+        if (body[key] === 'true') body[key] = true;
+        else if (body[key] === 'false') body[key] = false;
+      }
+    }
+    return next.handle();
+  }
+}
 
 @Controller('tasks')
 @UseGuards(JwtAuthGuard)
@@ -56,10 +91,11 @@ export class TasksController {
   }
 
   @Post()
-  async create(@CurrentUser() user: AuthUser, @Body() dto: CreateTaskDto) {
+  @UseInterceptors(CleanupFailedTaskUpload, FileInterceptor('file', multerOptions), ParseTaskMultipartFields)
+  async create(@CurrentUser() user: AuthUser, @Body() dto: CreateTaskDto, @UploadedFile() file?: Express.Multer.File) {
     const actor = await this.authorize(user, 'TASK_CREATE');
     if (dto.departmentIds !== undefined) await this.security.requirePermission(actor, 'TASK_ASSIGN');
-    return this.service.create(actor, dto);
+    return this.service.create(actor, dto, file);
   }
 
   @Get()
@@ -85,6 +121,20 @@ export class TasksController {
   @Get(':id')
   async get(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.service.get(await this.authorizeAny(user, TASK_VIEW_PERMISSIONS), id);
+  }
+
+  @Get(':id/source-file')
+  async sourceFile(
+    @CurrentUser() user: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    const file = await this.service.sourceFile(await this.authorizeAny(user, TASK_VIEW_PERMISSIONS), id);
+    const { stream, length } = await openStoredFile(file.storage_key);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Disposition', `attachment; filename="source-file"; filename*=UTF-8''${encodeURIComponent(file.file_name)}`);
+    return new StreamableFile(stream, { type: file.mime_type, length });
   }
 
   @Patch(':id')

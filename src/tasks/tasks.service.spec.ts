@@ -152,6 +152,7 @@ describe('TasksService', () => {
       .mockResolvedValueOnce([task])
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
       .mockResolvedValueOnce([]);
     const db = {
       manager: { query: managerQuery },
@@ -165,6 +166,7 @@ describe('TasksService', () => {
     await expect(service.get(actor, task.id)).resolves.toEqual({
       ...task,
       resultFiles: [],
+      sourceFile: null,
     });
     expect(security.canViewDepartment).toHaveBeenCalledWith(actor, task.department_id);
   });
@@ -189,7 +191,8 @@ describe('TasksService', () => {
       .mockResolvedValueOnce([task])
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([file]);
+      .mockResolvedValueOnce([file])
+      .mockResolvedValueOnce([]);
     const db = {
       manager: { query: managerQuery },
     } as unknown as DataSource;
@@ -351,6 +354,7 @@ describe('TasksService', () => {
     };
     const managerQuery = vi.fn()
       .mockResolvedValueOnce([task])
+      .mockResolvedValueOnce([])
       .mockResolvedValueOnce([]);
     const db = {
       manager: { query: managerQuery },
