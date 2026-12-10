@@ -76,6 +76,14 @@ Apply `database/migrations/20261129_department_assignment_role.sql` before deplo
 
 Each route's `department_role` is `MAIN` (phụ trách chính), `COORDINATE` (phối hợp), or `null` (chưa xác định). It is returned in the create response, `GET /api/tasks/{id}/routes`, and the workflow inbox. It is a display label only and does not change permissions, notifications, or processing. Existing multi-department tasks with multiple active routes retain `null` because the main department is unknown; existing single-department routes are marked `MAIN`. The legacy `/route` endpoint also creates a `MAIN` route.
 
+## Incoming document classification and visibility
+
+Apply `database/migrations/20261203_document_access_and_classification.sql` before deploying. New incoming documents accept `processingType` as `NEEDS_PROCESSING` (default) or `READ_ONLY`; `GET /api/documents/inbox` and `GET /api/documents` can filter with the same `processingType` query parameter. New documents inherit their organization and receiver from the authenticated account.
+
+Incoming documents are scoped to the user's organization. `QUAN_TRI_VIEN` and `LANH_DAO_CO_QUAN` can see all documents in that organization. `LANH_DAO_PHONG` can see documents in fields mapped to their department, plus documents routed/assigned to them or their department by `LANH_DAO_CO_QUAN`. `CHUYEN_VIEN` can see only documents assigned directly to them by `LANH_DAO_CO_QUAN` or `LANH_DAO_PHONG`. Assignments use existing tasks linked by `documentId` and their active assignments/routes. These checks also apply to document details and file previews/downloads.
+
+Manage the many-to-many field/department mapping with `PUT /api/document-fields/{fieldId}/departments`, using `{"departmentIds":["<department UUID>"]}`; an empty array removes the mapping. Only `QUAN_TRI_VIEN` or `LANH_DAO_CO_QUAN` can change it. `GET /api/document-fields` returns each field's `departmentIds`.
+
 Use the route `id` as `routeId` in the JSON body of `POST /api/tasks/{id}/accept`, `/delegate`, `/progress`, `/submit-review` and `/review`. For multipart submission, send `routeId` as a text field. Each route has its own `work_status`, responsible user, progress, result and result file. The existing `GET /api/tasks/{id}/routes` returns these fields; task details list files with their `routeId` and existing download URLs. `POST /api/tasks/{id}/remind?routeId=...` targets that route's responsible user. Existing single-department tasks continue to use their existing requests without `routeId`; `/route` cannot replace the routes of a shared task.
 
 `POST /api/tasks/{id}/accept` also accepts an optional `note` string of up to 2,000 characters, for example `{"routeId":"<route UUID>","note":"Đã tiếp nhận"}`. The note is recorded in the `ACCEPT` history entry's `new_value`, not in the original route note. It is also supported for single-department tasks without `routeId`.
@@ -85,6 +93,10 @@ The issuer can manually complete the shared task at any time using `POST /api/ta
 The PostgreSQL integration test is opt-in: point `TASK_TEST_DB_SOCKET`, `TASK_TEST_DB_PORT`, `TASK_TEST_DB_USER`, and optionally `TASK_TEST_DB_NAME` at a **disposable** database with the application schema and migration already applied, then run `npx vitest run src/tasks/multi-department.integration.spec.ts`. The test writes fixtures and must not run against production.
 
 ## Task reminder email
+
+### Public task report
+
+`GET /api/public/reports/tasks/by-department` is unauthenticated and returns aggregate counts by active organization and department (including per-status totals, completed, overdue, and average progress). It excludes tasks marked confidential and does not return task descriptions, individual names, or task-level records. Multi-department tasks are counted once per active route, using that route's processing status. Optional inclusive date filters are `startDateFrom`/`startDateTo` for the task start date and `dueDateFrom`/`dueDateTo` for the due date; each range can be supplied independently, for example `?startDateFrom=2026-01-01&startDateTo=2026-01-31`.
 
 Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, and `MAIL_FROM` in the backend environment. Configure `FRONTEND_URL` to the frontend origin; reminder links default to `https://qlcv.aiphuongtankhai.vn` when it is unset. The existing transport uses STARTTLS on port 587 (`secure: false`); implicit TLS on port 465 requires changing the transport configuration. Keep credentials out of version control.
 

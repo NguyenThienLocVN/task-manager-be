@@ -26,4 +26,15 @@ describe('TaskSecurityService department visibility', () => {
     await expect(service.canViewDepartment(actor, 'another-department')).resolves.toBe(false);
     expect(query).not.toHaveBeenCalled();
   });
+
+  it('resolves role membership from active database records', async () => {
+    const query = vi.fn().mockResolvedValue([{ id: 1 }]);
+    const service = new TaskSecurityService({ query } as unknown as DataSource);
+
+    await expect(service.hasAnyRole(actor, ['QUAN_TRI_VIEN', 'LANH_DAO_CO_QUAN'])).resolves.toBe(true);
+    expect(query).toHaveBeenCalledWith(
+      expect.stringContaining('r.is_active = TRUE AND u.is_active = TRUE'),
+      [actor.id, ['QUAN_TRI_VIEN', 'LANH_DAO_CO_QUAN']],
+    );
+  });
 });

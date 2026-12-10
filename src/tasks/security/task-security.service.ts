@@ -59,6 +59,21 @@ export class TaskSecurityService {
     return rows.length > 0;
   }
 
+  async hasAnyRole(actor: TaskActor, codes: string[]): Promise<boolean> {
+    if (!codes.length) return false;
+    const rows = await this.db.query(
+      `SELECT 1
+      FROM public.user_roles ur
+      JOIN public.roles r ON r.id = ur.role_id
+      JOIN public.users u ON u.id = ur.user_id
+      WHERE ur.user_id = $1 AND r.code = ANY($2::text[])
+        AND r.is_active = TRUE AND u.is_active = TRUE AND u.is_locked = FALSE
+      LIMIT 1`,
+      [actor.id, codes],
+    );
+    return rows.length > 0;
+  }
+
   async canViewDepartment(
     actor: TaskActor,
     departmentId: string | null,

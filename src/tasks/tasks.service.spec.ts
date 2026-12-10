@@ -309,6 +309,63 @@ describe('TasksService', () => {
     ]);
   });
 
+  it('returns only public aggregate task metrics grouped by organization and department', async () => {
+    const data = [{
+      organizationId: 'organization-id',
+      organizationName: 'Cơ quan',
+      departmentId: 'department-id',
+      departmentName: 'Phòng',
+      total: 3,
+      completed: 1,
+    }];
+    const query = vi.fn().mockResolvedValue(data);
+    const service = createService({ query } as unknown as DataSource, {} as TaskSecurityService);
+
+    await expect(service.publicDepartmentReport()).resolves.toMatchObject({ data });
+    expect(query).toHaveBeenCalledOnce();
+    expect(query.mock.calls[0][0]).toContain("unit.report_status = 'COMPLETED'");
+    expect(query.mock.calls[0][0]).toContain('t.is_confidential = FALSE');
+    expect(query.mock.calls[0][0]).toContain('r.work_status AS report_status');
+    expect(query.mock.calls[0][0]).toContain('GROUP BY o.id, o.name, d.id, d.name');
+    expect(query.mock.calls[0][0]).not.toContain('full_name');
+    expect(query.mock.calls[0][0]).not.toContain('description');
+  });
+
+  it('filters the public report by inclusive start and due date ranges', async () => {
+    const query = vi.fn().mockResolvedValue([]);
+    const service = createService({ query } as unknown as DataSource, {} as TaskSecurityService);
+
+    await service.publicDepartmentReport({
+      startDateFrom: '2026-01-01',
+      startDateTo: '2026-01-31',
+      dueDateFrom: '2026-02-01',
+      dueDateTo: '2026-02-28',
+    });
+
+    expect(query).toHaveBeenCalledOnce();
+    expect(query.mock.calls[0][0]).toContain('unit.start_date >= $1::date');
+    expect(query.mock.calls[0][0]).toContain('unit.start_date <= $2::date');
+    expect(query.mock.calls[0][0]).toContain('unit.due_date >= $3::date');
+    expect(query.mock.calls[0][0]).toContain('unit.due_date <= $4::date');
+    expect(query.mock.calls[0][1]).toEqual([
+      '2026-01-01',
+      '2026-01-31',
+      '2026-02-01',
+      '2026-02-28',
+    ]);
+  });
+
+  it('rejects reversed date ranges in the public report', async () => {
+    const query = vi.fn();
+    const service = createService({ query } as unknown as DataSource, {} as TaskSecurityService);
+
+    await expect(service.publicDepartmentReport({
+      startDateFrom: '2026-02-01',
+      startDateTo: '2026-01-31',
+    })).rejects.toThrow('startDateFrom must not be after startDateTo');
+    expect(query).not.toHaveBeenCalled();
+  });
+
   it('lets TASK_VIEW_ALL users list tasks across organizations', async () => {
     const query = vi.fn()
       .mockResolvedValueOnce([{ total: 10 }])

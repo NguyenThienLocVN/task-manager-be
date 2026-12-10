@@ -43,6 +43,12 @@ export class QueryTasksDto {
 export class QueryTaskReportDto extends OmitType(QueryTasksDto, ['page', 'limit'] as const) {
   @IsOptional() @IsIn(['department', 'responsible']) groupBy: 'department' | 'responsible' = 'department';
 }
+export class PublicTaskReportQueryDto {
+  @IsOptional() @IsDateString() startDateFrom?: string;
+  @IsOptional() @IsDateString() startDateTo?: string;
+  @IsOptional() @IsDateString() dueDateFrom?: string;
+  @IsOptional() @IsDateString() dueDateTo?: string;
+}
 export class SetStatusDto {
   @IsIn(TASK_STATUSES) status!: TaskStatus;
   @IsOptional() @IsString() result?: string;
