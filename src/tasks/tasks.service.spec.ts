@@ -325,6 +325,25 @@ describe('TasksService', () => {
     ]);
   });
 
+  it.each([
+    ['true', "t.due_date < CURRENT_DATE AND t.status NOT IN ('COMPLETED','CANCELLED')"],
+    ['false', "(t.due_date IS NULL OR t.due_date >= CURRENT_DATE OR t.status IN ('COMPLETED','CANCELLED'))"],
+  ])('filters task lists by overdue=%s', async (overdue, expectedCondition) => {
+    const query = vi.fn().mockResolvedValue([{ total: 0 }]);
+    const db = { query } as unknown as DataSource;
+    const security = {
+      hasAnyPermission: vi.fn().mockResolvedValue(false),
+      canViewDepartment: vi.fn().mockResolvedValue(false),
+    } as unknown as TaskSecurityService;
+    const service = createService(db, security);
+
+    await service.list(actor, { overdue });
+
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(query.mock.calls[0][0]).toContain(expectedCondition);
+    expect(query.mock.calls[1][0]).toContain(expectedCondition);
+  });
+
   it('includes same-department tasks in the task list for department viewers', async () => {
     const query = vi.fn()
       .mockResolvedValueOnce([{ total: 1 }])
@@ -344,6 +363,24 @@ describe('TasksService', () => {
       actor.id,
       actor.departmentId,
     ]);
+  });
+
+  it('counts overdue report items only when the task and its route are incomplete', async () => {
+    const query = vi.fn().mockResolvedValue([]);
+    const db = { query } as unknown as DataSource;
+    const security = {
+      hasAnyPermission: vi.fn().mockResolvedValue(false),
+      canViewDepartment: vi.fn().mockResolvedValue(false),
+    } as unknown as TaskSecurityService;
+    const service = createService(db, security);
+
+    await service.report(actor, { groupBy: 'department' });
+
+    const sql = query.mock.calls[0][0] as string;
+    expect(sql).toContain("t.status NOT IN ('COMPLETED','CANCELLED')");
+    expect(sql).toContain('AND task_group.has_incomplete_route');
+    expect(sql).toContain("BOOL_OR(r.work_status NOT IN ('COMPLETED','CANCELLED')) AS has_incomplete_route");
+    expect(sql).toContain('TRUE AS has_incomplete_route');
   });
 
   it('lets TASK_VIEW_ALL users list tasks across organizations', async () => {

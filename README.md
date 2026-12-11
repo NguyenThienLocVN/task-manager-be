@@ -53,7 +53,7 @@ The create response includes `sourceFile` when a file was uploaded; `GET /api/ta
 
 ## Filtering tasks
 
-`GET /api/tasks` and `GET /api/tasks/my-tasks` accept `status` and `departmentId` query parameters. For example, `GET /api/tasks?status=COMPLETED&departmentId=<department UUID>` returns completed tasks associated with that department. These filters can be combined with the existing pagination and other task filters; the response contains `data` and `meta`.
+`GET /api/tasks` and `GET /api/tasks/my-tasks` accept `status`, `overdue`, and `departmentId` query parameters. For example, `GET /api/tasks?status=COMPLETED&overdue=false&departmentId=<department UUID>` returns completed tasks associated with that department. `overdue=true` selects tasks past their due date that are neither completed nor cancelled; `overdue=false` selects tasks that are not overdue, including tasks without a due date and completed/cancelled tasks. These filters can be combined with the existing pagination and other task filters; the response contains `data` and `meta`.
 
 `status` must be one of `NEW`, `ASSIGNED`, `IN_PROGRESS`, `PENDING_REVIEW`, `COMPLETED`, or `CANCELLED`. `departmentId` must be a department UUID. Both filters are applied together, and normal task visibility permissions still apply. For multi-department tasks, `departmentId` matches a task route; `status` filters the shared task's overall status.
 

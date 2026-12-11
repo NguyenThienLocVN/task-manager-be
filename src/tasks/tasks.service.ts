@@ -311,7 +311,11 @@ export class TasksService {
     addCmp('t.due_date','>=',q.dueDateFrom);
     addCmp('t.due_date','<=',q.dueDateTo);
     if(q.search){params.push('%'+q.search+'%');filters.push(`(t.title ILIKE $${params.length} OR t.task_code ILIKE $${params.length})`);}
-    if(q.overdue==='true') filters.push(`t.due_date < CURRENT_DATE AND t.status NOT IN ('COMPLETED','CANCELLED')`);
+    if(q.overdue==='true') {
+      filters.push(`t.due_date < CURRENT_DATE AND t.status NOT IN ('COMPLETED','CANCELLED')`);
+    } else if(q.overdue==='false') {
+      filters.push(`(t.due_date IS NULL OR t.due_date >= CURRENT_DATE OR t.status IN ('COMPLETED','CANCELLED'))`);
+    }
     if(mine && !canViewAll) {
       params.push(actor.id);
       const actorParam = `$${params.length}`;
@@ -509,14 +513,22 @@ export class TasksService {
       count(*) FILTER (WHERE t.status='PENDING_REVIEW')::int AS "pendingReview",
       count(*) FILTER (WHERE t.status='COMPLETED')::int AS completed,
       count(*) FILTER (WHERE t.status='CANCELLED')::int AS cancelled,
-      count(*) FILTER (WHERE t.due_date<CURRENT_DATE AND t.status NOT IN ('COMPLETED','CANCELLED'))::int AS overdue,
+      count(*) FILTER (
+        WHERE t.due_date<CURRENT_DATE
+          AND t.status NOT IN ('COMPLETED','CANCELLED')
+          AND task_group.has_incomplete_route
+      )::int AS overdue,
       COALESCE(round(avg(t.progress_percent),1),0)::float AS "avgProgress"
       FROM public.tasks t
       JOIN LATERAL (
-        SELECT DISTINCT ${routeKey} AS id FROM public.task_workflow_routes r
+        SELECT ${routeKey} AS id,
+          BOOL_OR(r.work_status NOT IN ('COMPLETED','CANCELLED')) AS has_incomplete_route
+        FROM public.task_workflow_routes r
         WHERE t.is_multi_department AND r.task_id=t.id AND r.is_multi_department
           AND r.route_status IN ('PENDING','ACCEPTED')${routeWhere}
-        UNION ALL SELECT ${legacyKey} AS id WHERE NOT t.is_multi_department
+        GROUP BY ${routeKey}
+        UNION ALL SELECT ${legacyKey} AS id, TRUE AS has_incomplete_route
+          WHERE NOT t.is_multi_department
       ) task_group ON TRUE
       ${join} WHERE ${where}
       GROUP BY ${key}, ${name} ORDER BY total DESC, ${name} NULLS LAST`,params);
