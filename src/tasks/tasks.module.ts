@@ -7,10 +7,9 @@ import { WorkflowService } from './workflow/workflow.service';
 import { WorkflowController } from './workflow/workflow.controller';
 import { TaskSecurityService } from './security/task-security.service';
 import { MailModule } from '../mail/mail.module';
-import { PublicTaskReportsController } from './public-task-reports.controller';
 @Module({
   imports: [JwtModule.register({}), MailModule],
-  controllers: [TasksController, WorkflowController, PublicTaskReportsController],
+  controllers: [TasksController, WorkflowController],
   providers: [JwtAuthGuard, TaskSecurityService, TasksService, WorkflowService],
   exports: [JwtAuthGuard, TaskSecurityService],
 })

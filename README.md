@@ -51,6 +51,12 @@ Multipart scalar fields are text. Use `true`/`false` for `isImportant` and `isCo
 
 The create response includes `sourceFile` when a file was uploaded; `GET /api/tasks/{id}` returns `sourceFile` metadata and `downloadUrl`, or `null` when there is no uploaded source. The existing `document_id` identifies a linked document. Download an uploaded source from `GET /api/tasks/{id}/source-file`; the existing task-view permission and task-access checks apply. The uploaded source cannot currently be replaced or removed separately; a task with one cannot be updated to link a `documentId`. Deleting the task deletes its uploaded source, but never deletes a linked document.
 
+## Filtering tasks
+
+`GET /api/tasks` and `GET /api/tasks/my-tasks` accept `status` and `departmentId` query parameters. For example, `GET /api/tasks?status=COMPLETED&departmentId=<department UUID>` returns completed tasks associated with that department. These filters can be combined with the existing pagination and other task filters; the response contains `data` and `meta`.
+
+`status` must be one of `NEW`, `ASSIGNED`, `IN_PROGRESS`, `PENDING_REVIEW`, `COMPLETED`, or `CANCELLED`. `departmentId` must be a department UUID. Both filters are applied together, and normal task visibility permissions still apply. For multi-department tasks, `departmentId` matches a task route; `status` filters the shared task's overall status.
+
 ## Assigning one task to multiple departments
 
 Apply `database/migrations/20261128_multi_department_tasks.sql` before deploying the backend. The migration requires the existing task workflow and result-file tables and must be applied once, with a backup and the usual deployment precautions. It does not convert existing tasks. Deploy compatible backend instances together.
@@ -93,10 +99,6 @@ The issuer can manually complete the shared task at any time using `POST /api/ta
 The PostgreSQL integration test is opt-in: point `TASK_TEST_DB_SOCKET`, `TASK_TEST_DB_PORT`, `TASK_TEST_DB_USER`, and optionally `TASK_TEST_DB_NAME` at a **disposable** database with the application schema and migration already applied, then run `npx vitest run src/tasks/multi-department.integration.spec.ts`. The test writes fixtures and must not run against production.
 
 ## Task reminder email
-
-### Public task report
-
-`GET /api/public/reports/tasks/by-department` is unauthenticated and returns aggregate counts by active organization and department (including per-status totals, completed, overdue, and average progress). It excludes tasks marked confidential and does not return task descriptions, individual names, or task-level records. Multi-department tasks are counted once per active route, using that route's processing status. Optional inclusive date filters are `startDateFrom`/`startDateTo` for the task start date and `dueDateFrom`/`dueDateTo` for the due date; each range can be supplied independently, for example `?startDateFrom=2026-01-01&startDateTo=2026-01-31`.
 
 Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, and `MAIL_FROM` in the backend environment. Configure `FRONTEND_URL` to the frontend origin; reminder links default to `https://qlcv.aiphuongtankhai.vn` when it is unset. The existing transport uses STARTTLS on port 587 (`secure: false`); implicit TLS on port 465 requires changing the transport configuration. Keep credentials out of version control.
 
