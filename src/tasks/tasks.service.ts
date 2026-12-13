@@ -347,8 +347,7 @@ export class TasksService {
   }
   async delete(actor: Actor, id: string) {
     const deleted = await this.db.transaction(async m => {
-      const root = await this.task(m, actor, id, true);
-      this.assertManager(actor, root);
+      await this.task(m, actor, id, true);
 
       const descendants = await m.query(
         `WITH RECURSIVE task_tree(id) AS (

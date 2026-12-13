@@ -365,6 +365,29 @@ describe('TasksService', () => {
     ]);
   });
 
+  it('allows authorized deletion of another user task within the actor organization', async () => {
+    const task = {
+      id: 'task-id',
+      organization_id: actor.organizationId,
+      created_by: 'another-user',
+      assigned_by: 'another-user',
+    };
+    const transactionQuery = vi.fn(async (sql: string) => {
+      if (sql.includes('SELECT * FROM public.tasks WHERE')) return [task];
+      if (sql.includes('WITH RECURSIVE task_tree')) return [{ id: task.id }];
+      if (sql.includes('DELETE FROM public.task_result_files') || sql.includes('DELETE FROM public.task_source_files')) return [[], 0];
+      return [];
+    });
+    const db = {
+      transaction: (callback: (manager: { query: typeof transactionQuery }) => Promise<unknown>) =>
+        callback({ query: transactionQuery }),
+    } as unknown as DataSource;
+    const service = createService(db, {} as TaskSecurityService);
+
+    await expect(service.delete(actor, task.id)).resolves.toMatchObject({ deleted: true, id: task.id });
+    expect(transactionQuery.mock.calls[0][1]).toEqual([task.id, actor.organizationId]);
+  });
+
   it('counts overdue report items only when the task and its route are incomplete', async () => {
     const query = vi.fn().mockResolvedValue([]);
     const db = { query } as unknown as DataSource;

@@ -38,3 +38,42 @@ describe('TaskSecurityService department visibility', () => {
     );
   });
 });
+
+describe('TaskSecurityService task delete permission overrides', () => {
+  const actor: TaskActor = {
+    id: 'user-id',
+    organizationId: 'organization-id',
+    departmentId: null,
+    roles: [],
+  };
+
+  it('grants TASK_DELETE when an explicit override enables it', async () => {
+    const query = vi.fn().mockResolvedValue([{ enabled: true }]);
+    const service = new TaskSecurityService({ query } as unknown as DataSource);
+
+    await expect(service.requirePermission(actor, 'TASK_DELETE')).resolves.toBeUndefined();
+    expect(query).toHaveBeenCalledWith(
+      'SELECT enabled FROM public.user_task_delete_permission_overrides WHERE user_id=$1',
+      [actor.id],
+    );
+  });
+
+  it('denies TASK_DELETE when an explicit override disables an inherited permission', async () => {
+    const query = vi.fn().mockResolvedValue([{ enabled: false }]);
+    const service = new TaskSecurityService({ query } as unknown as DataSource);
+
+    await expect(service.requirePermission(actor, 'TASK_DELETE')).rejects.toThrow('Thiếu quyền TASK_DELETE');
+    expect(query).toHaveBeenCalledOnce();
+  });
+
+  it('falls back to role permissions when no explicit override exists', async () => {
+    const query = vi.fn()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: 1 }]);
+    const service = new TaskSecurityService({ query } as unknown as DataSource);
+
+    await expect(service.requirePermission(actor, 'TASK_DELETE')).resolves.toBeUndefined();
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(query.mock.calls[1][0]).toContain('p.code=$2');
+  });
+});

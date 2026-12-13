@@ -22,6 +22,17 @@ export class TaskSecurityService {
   }
 
   async requirePermission(actor: TaskActor, code: string): Promise<void> {
+    if (code === 'TASK_DELETE') {
+      const overrides = await this.db.query(
+        'SELECT enabled FROM public.user_task_delete_permission_overrides WHERE user_id=$1',
+        [actor.id],
+      );
+      if (overrides.length) {
+        if (overrides[0].enabled) return;
+        throw new ForbiddenException(`Thiếu quyền ${code}`);
+      }
+    }
+
     // Permission is resolved from DB instead of trusting roles embedded in an access token.
     const rows=await this.db.query(`SELECT 1 FROM public.user_roles ur
       JOIN public.roles r ON r.id=ur.role_id

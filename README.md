@@ -57,6 +57,10 @@ The create response includes `sourceFile` when a file was uploaded; `GET /api/ta
 
 `status` must be one of `NEW`, `ASSIGNED`, `IN_PROGRESS`, `PENDING_REVIEW`, `COMPLETED`, or `CANCELLED`. `departmentId` must be a department UUID. Both filters are applied together, and normal task visibility permissions still apply. For multi-department tasks, `departmentId` matches a task route; `status` filters the shared task's overall status.
 
+## Task deletion permissions
+
+Apply `database/migrations/20261213_task_delete_permission_overrides.sql` before deploying. An `ADMIN` can inspect effective deletion permissions for accounts in their organization with `GET /api/task-delete-permissions`. To set or override an account's permission, call `PUT /api/task-delete-permissions/{userId}` with `{"enabled":true}` or `{"enabled":false}`. The response and list include `rolePermission`, the explicit `override`, and `hasTaskDeletePermission`. An explicit override takes precedence over role-based `TASK_DELETE`; `false` can therefore revoke a role-inherited permission. An account with effective `TASK_DELETE` may delete any task in the same organization.
+
 ## Assigning one task to multiple departments
 
 Apply `database/migrations/20261128_multi_department_tasks.sql` before deploying the backend. The migration requires the existing task workflow and result-file tables and must be applied once, with a backup and the usual deployment precautions. It does not convert existing tasks. Deploy compatible backend instances together.
