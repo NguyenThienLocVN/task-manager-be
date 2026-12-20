@@ -327,7 +327,10 @@ export class TasksService {
     const {where,params}=await this.buildFilters(actor,q,mine);
     const count=await this.db.query(`SELECT count(*)::int total FROM public.tasks t WHERE ${where}`,params);
     const limit=q.limit??20,page=q.page??1;
-    const data=await this.db.query(`SELECT t.* FROM public.tasks t WHERE ${where} ORDER BY t.created_at DESC,t.id DESC LIMIT $${params.length+1} OFFSET $${params.length+2}`,[...params,limit,(page-1)*limit]);
+    const data=await this.db.query(`SELECT t.*,
+      (SELECT count(*)::int FROM public.task_alerts ta WHERE ta.task_id=t.id) AS task_attempt_count
+      FROM public.tasks t WHERE ${where} ORDER BY t.created_at DESC,t.id DESC
+      LIMIT $${params.length+1} OFFSET $${params.length+2}`,[...params,limit,(page-1)*limit]);
     return {data,meta:{total:count[0].total,page,limit,totalPages:Math.ceil(count[0].total/limit)}};
   }
   async update(actor: Actor, id: string, dto: UpdateTaskDto) {

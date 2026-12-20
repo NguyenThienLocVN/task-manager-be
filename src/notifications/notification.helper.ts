@@ -8,6 +8,7 @@ export enum NotificationType {
   TASK_APPROVED = 'TASK_APPROVED',
   TASK_REJECTED = 'TASK_REJECTED',
   TASK_COMMENT = 'TASK_COMMENT',
+  TASK_ALERT = 'TASK_ALERT',
 }
 
 export type NotifyInput = {

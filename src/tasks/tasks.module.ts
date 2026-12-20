@@ -9,10 +9,12 @@ import { TaskSecurityService } from './security/task-security.service';
 import { MailModule } from '../mail/mail.module';
 import { TaskDeletePermissionsController } from './task-delete-permissions.controller';
 import { TaskDeletePermissionsService } from './task-delete-permissions.service';
+import { TaskAlertsController } from './task-alerts.controller';
+import { TaskAlertsService } from './task-alerts.service';
 @Module({
   imports: [JwtModule.register({}), MailModule],
-  controllers: [TasksController, WorkflowController, TaskDeletePermissionsController],
-  providers: [JwtAuthGuard, TaskSecurityService, TasksService, WorkflowService, TaskDeletePermissionsService],
+  controllers: [TasksController, WorkflowController, TaskDeletePermissionsController, TaskAlertsController],
+  providers: [JwtAuthGuard, TaskSecurityService, TasksService, WorkflowService, TaskDeletePermissionsService, TaskAlertsService],
   exports: [JwtAuthGuard, TaskSecurityService],
 })
 export class TasksModule {}

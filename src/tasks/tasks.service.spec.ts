@@ -288,6 +288,24 @@ describe('TasksService', () => {
     expect(query.mock.calls[1][0]).toContain('t.document_id=$3');
   });
 
+  it.each([0, 3])('includes the total alert attempt count (%i) in task list items', async taskAttemptCount => {
+    const task = { id: 'task-id', task_attempt_count: taskAttemptCount };
+    const query = vi.fn()
+      .mockResolvedValueOnce([{ total: 1 }])
+      .mockResolvedValueOnce([task]);
+    const db = { query } as unknown as DataSource;
+    const security = {
+      hasAnyPermission: vi.fn().mockResolvedValue(false),
+      canViewDepartment: vi.fn().mockResolvedValue(false),
+    } as unknown as TaskSecurityService;
+    const service = createService(db, security);
+
+    await expect(service.list(actor, {})).resolves.toMatchObject({ data: [task] });
+    expect(query.mock.calls[1][0]).toContain(
+      '(SELECT count(*)::int FROM public.task_alerts ta WHERE ta.task_id=t.id) AS task_attempt_count',
+    );
+  });
+
   it('filters task lists by completed status and department, including shared-task routes', async () => {
     const query = vi.fn()
       .mockResolvedValueOnce([{ total: 1 }])

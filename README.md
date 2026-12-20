@@ -53,13 +53,32 @@ The create response includes `sourceFile` when a file was uploaded; `GET /api/ta
 
 ## Filtering tasks
 
-`GET /api/tasks` and `GET /api/tasks/my-tasks` accept `status`, `overdue`, and `departmentId` query parameters. For example, `GET /api/tasks?status=COMPLETED&overdue=false&departmentId=<department UUID>` returns completed tasks associated with that department. `overdue=true` selects tasks past their due date that are neither completed nor cancelled; `overdue=false` selects tasks that are not overdue, including tasks without a due date and completed/cancelled tasks. These filters can be combined with the existing pagination and other task filters; the response contains `data` and `meta`.
+`GET /api/tasks` and `GET /api/tasks/my-tasks` accept `status`, `overdue`, and `departmentId` query parameters. For example, `GET /api/tasks?status=COMPLETED&overdue=false&departmentId=<department UUID>` returns completed tasks associated with that department. `overdue=true` selects tasks past their due date that are neither completed nor cancelled; `overdue=false` selects tasks that are not overdue, including tasks without a due date and completed/cancelled tasks. These filters can be combined with the existing pagination and other task filters; the response contains `data` and `meta`. Each task in `data` includes `task_attempt_count`, the total number of recorded task alert attempts (0 when none have been recorded).
 
 `status` must be one of `NEW`, `ASSIGNED`, `IN_PROGRESS`, `PENDING_REVIEW`, `COMPLETED`, or `CANCELLED`. `departmentId` must be a department UUID. Both filters are applied together, and normal task visibility permissions still apply. For multi-department tasks, `departmentId` matches a task route; `status` filters the shared task's overall status.
 
 ## Task deletion permissions
 
 Apply `database/migrations/20261213_task_delete_permission_overrides.sql` before deploying. An `ADMIN` can inspect effective deletion permissions for accounts in their organization with `GET /api/task-delete-permissions`. To set or override an account's permission, call `PUT /api/task-delete-permissions/{userId}` with `{"enabled":true}` or `{"enabled":false}`. The response and list include `rolePermission`, the explicit `override`, and `hasTaskDeletePermission`. An explicit override takes precedence over role-based `TASK_DELETE`; `false` can therefore revoke a role-inherited permission. An account with effective `TASK_DELETE` may delete any task in the same organization.
+
+## Task alerts
+
+Apply `database/migrations/20261218_task_alerts.sql`, `database/migrations/20261218_task_alerts_attempt_counter.sql`, and then `database/migrations/20261218_task_alerts_global_attempt_counter.sql` before deploying; grant the backend role `SELECT, INSERT, UPDATE, DELETE` on `public.task_alerts` if migrations use a different role. Active users with either the `LANH_DAO_CO_QUAN` or `LANH_DAO_PHONG` role can send alerts and view their history for tasks in their own organization. Role membership is checked in the database, not trusted from the access token.
+
+`POST /api/tasks/{id}/alerts` sends one alert to one active, unlocked recipient:
+
+```json
+{
+  "recipientId": "<user UUID>",
+  "recipientType": "RESPONSIBLE",
+  "method": "IN_APP",
+  "message": "Đề nghị khẩn trương xử lý công việc"
+}
+```
+
+`recipientType` is `RESPONSIBLE` (the current responsible user) or `DEPARTMENT_LEADER` (an active `LANH_DAO_PHONG` in the task's department). `method` is `IN_APP` or `EMAIL`; email requires the recipient to have an address. For a multi-department task, include `routeId` for a pending or accepted route; the recipient must match that route. Omit `routeId` for other tasks. Internal alerts create a `TASK_ALERT` notification. Email uses the configured SMTP service.
+
+`GET /api/tasks/{id}/alerts?page=1&limit=20` returns `items`, `total`, `sent`, `failed`, `pending`, `page`, and `limit`. Each item records the sender, recipient, time, method, content, status, `attempt_number` (the persisted sequence number for the task, shared across all recipients and methods), `task_attempt_count` (the total number of recorded attempts for the task), `recipient_method_attempt_count` (a deprecated alias of `task_attempt_count` retained for compatibility), and `recipient_method_sent_count` (successful sends to that recipient by that method). `attempt_number` and `task_attempt_count` are independent of recipient, method, and pagination; for one task they display a single ascending sequence such as 1/3, 2/3, 3/3. The attempt number is reserved before delivery, so it increases even when email delivery fails or remains unconfirmed. Failed email attempts are recorded as `FAILED`; `PENDING` means delivery outcome is not confirmed, including an interruption after SMTP acceptance. Do not retry pending alerts blindly. Counts exclude the legacy `/remind` endpoint. Alert records are removed when the task is deleted.
 
 ## Assigning one task to multiple departments
 
